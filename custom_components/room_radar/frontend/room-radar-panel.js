@@ -301,7 +301,7 @@ class RoomRadarPanel extends HTMLElement {
     for (const map of this._main.querySelectorAll(".map:not(.editing)")) {
       const floor = map.dataset.floor, plan = this._plan(floor), layer = map.querySelector(".people");
       if (!plan) continue;
-      const here = this._visible().filter((p) => p.position?.floor_id === floor);
+      const here = this._visible().filter((p) => p.area_id && p.position?.floor_id === floor);
       const width = map.clientWidth || 600, step = 34;
       const spots = [];
       for (const p of here) {
@@ -694,7 +694,7 @@ class RoomRadarPanel extends HTMLElement {
     const w = this._wizard, { current, proposed } = w.proposal;
     const warnings = proposed.warnings.map((x) => {
       const [kind, id] = x.split(":");
-      return kind === "large_offset" ? `${this._proxyName(id)} needs a large correction. Check that it isn't behind metal or a TV, and that you stood one metre from it.` : "The measurement further away didn't fit, so the fading stays as it is. Check the distance you typed.";
+      return kind === "large_offset" ? `${this._proxyName(id)} needs a large correction, which usually means a bad measurement. Measure it again from one metre, with nothing between the phone and the proxy.` : "The measurement further away didn't fit, so the fading stays as it is. Check the distance you typed.";
     });
     return `<h2>Save this to Bermuda?</h2>${warnings.map((t) => `<p class="warntext">${esc(t)}</p>`).join("")}
       ${w.proposal.phone_ref_power ? `<p class="hint">This phone has its own signal strength in Bermuda (${w.proposal.phone_ref_power} dBm), so the corrections are worked out against that.</p>` : ""}

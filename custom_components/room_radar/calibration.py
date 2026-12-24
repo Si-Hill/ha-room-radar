@@ -18,6 +18,7 @@ from typing import Any
 ATTENUATION_MIN = 1.5
 ATTENUATION_MAX = 6.0
 MIN_WALK_DISTANCE = 2.0  # metres; nearer than this says little about how the signal fades
+LARGE_OFFSET = 10  # dB; more than this is usually a bad measurement, not a deaf proxy
 
 
 @dataclass
@@ -62,7 +63,7 @@ def propose(
     new_offsets = {proxy: round(value) for proxy, value in offsets.items()}
     for proxy, rssi in one_metre.items():
         new_offsets[proxy] = max(-127, min(127, round(target - rssi)))
-        if abs(new_offsets[proxy]) > 15:
+        if abs(new_offsets[proxy]) > LARGE_OFFSET:
             warnings.append(f"large_offset:{proxy}")
 
     top = bottom = 0.0

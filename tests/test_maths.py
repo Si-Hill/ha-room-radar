@@ -87,4 +87,5 @@ def test_an_impossible_attenuation_is_not_used() -> None:
 
 
 def test_a_weak_proxy_is_pointed_out() -> None:
-    assert "large_offset:c" in _propose({"a": -70.0, "b": -70.0, "c": -95.0}).warnings
+    assert "large_offset:c" in _propose({"a": -70.0, "b": -70.0, "c": -83.0}).warnings
+    assert not _propose({"a": -70.0, "b": -70.0, "c": -78.0}).warnings
