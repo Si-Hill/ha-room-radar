@@ -25,6 +25,12 @@ def test_locate_copes_with_a_line_of_proxies_and_with_nonsense() -> None:
     assert abs(x) <= 31 and abs(y) <= 31
 
 
+def test_locate_finds_the_best_fit_when_the_distances_contradict_each_other() -> None:
+    proxies = [(9, 9, 1), (7, 1, 7), (0, 0, 1), (5, 9, 1), (4, 8, 7), (2, 1, 8)]
+    # A search that only goes downhill from the middle ends up at (10, 0.5), about 7 m from the best fit.
+    assert dist(locate([Anchor(*p) for p in proxies]), (4.6, 5.7)) < 0.2
+
+
 def test_two_proxies_give_a_point_between_them_nearer_the_near_one() -> None:
     x, y = locate([Anchor(0, 0, 1), Anchor(4, 0, 3)])
     assert 0 < x < 2 and y == 0

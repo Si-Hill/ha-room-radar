@@ -88,17 +88,19 @@ def weighted_centre(anchors: Sequence[Anchor]) -> Point:
     return x / total, y / total
 
 
-def locate(anchors: Sequence[Anchor]) -> Point:
-    """Where on the floor somebody is, from the distance to each proxy.
+def _misfit(anchors: Sequence[Anchor], x: float, y: float) -> float:
+    """How badly a spot fits the distances. 0 is a perfect fit."""
+    return sum(
+        a.trust / max(a.distance, MIN_DISTANCE) ** 2 * (((x - a.x) ** 2 + (y - a.y) ** 2 + a.rise**2) ** 0.5 - a.distance) ** 2
+        for a in anchors
+    )
 
-    With three or more proxies this finds the point that fits the distances best, by Gauss-Newton steps from the
-    weighted centre. Bluetooth distances are rough, and worse the further they are, so each counts by 1/distance².
-    The steps are damped, which also copes with proxies that stand in a line or right above the phone.
-    """
-    x, y = start = weighted_centre(anchors)
-    if len(anchors) < 3:
-        return start
-    for _ in range(25):
+
+def _downhill(anchors: Sequence[Anchor], x: float, y: float) -> Point:
+    """The best fit that can be reached from a starting spot (Levenberg-Marquardt)."""
+    misfit = _misfit(anchors, x, y)
+    damping = 0.05
+    for _ in range(40):
         a = b = c = gx = gy = total = 0.0
         for anchor in anchors:
             dx, dy = x - anchor.x, y - anchor.y
@@ -112,15 +114,40 @@ def locate(anchors: Sequence[Anchor]) -> Point:
             c += weight * jy * jy
             gx += weight * jx * error
             gy += weight * jy * error
-        a += 0.05 * total
-        c += 0.05 * total
+        a += damping * total
+        c += damping * total
         det = a * c - b * b
         step_x = (c * gx - b * gy) / det
         step_y = (a * gy - b * gx) / det
-        x -= step_x
-        y -= step_y
-        if step_x * step_x + step_y * step_y < 1e-6:
-            break
+        better = _misfit(anchors, x - step_x, y - step_y)
+        if better < misfit:
+            x, y, misfit = x - step_x, y - step_y, better
+            damping /= 3
+            if step_x * step_x + step_y * step_y < 1e-6:
+                break
+        else:
+            damping *= 5
+            if damping > 1e4:
+                break
+        damping = max(damping, 1e-3)
+    return x, y
+
+
+def locate(anchors: Sequence[Anchor]) -> Point:
+    """Where on the floor somebody is, from the distance to each proxy.
+
+    With three or more proxies this finds the point that fits the distances best. Bluetooth distances are rough,
+    and worse the further they are, so each counts by 1/distance². They often contradict each other, which leaves
+    more than one point that looks right from close by. So the search starts at the weighted centre and at every
+    proxy, only ever takes a step that fits better, and keeps the best point of all.
+    """
+    start = weighted_centre(anchors)
+    if len(anchors) < 3:
+        return start
+    x, y = min(
+        (_downhill(anchors, *p) for p in [start, *((a.x, a.y) for a in anchors)]),
+        key=lambda p: _misfit(anchors, *p),
+    )
     # Distances that contradict each other can push the answer well outside the proxies. Stay near them.
     xs = [anchor.x for anchor in anchors]
     ys = [anchor.y for anchor in anchors]
