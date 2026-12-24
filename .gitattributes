@@ -1,0 +1,3 @@
+# keep the pictures and scripts byte for byte
+* text=auto eol=lf
+*.png binary

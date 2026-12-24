@@ -1,0 +1,339 @@
+"""What Room Radar keeps (plans, names, known proxies) and how it combines that with Bermuda's readings."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from datetime import datetime, timedelta
+from hashlib import blake2b
+from pathlib import Path
+from secrets import token_hex
+import shutil
+from time import monotonic
+from typing import Any
+
+from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.helpers import area_registry as ar
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import floor_registry as fr
+from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.event import async_track_time_interval
+from homeassistant.helpers.storage import Store
+from homeassistant.util import dt as dt_util
+
+from . import bermuda
+from .const import (
+    BERMUDA_DOMAIN,
+    CHECK_INTERVAL_SECONDS,
+    DOMAIN,
+    FRESH_SECONDS,
+    IMAGE_DIR,
+    NO_FLOOR,
+    OFFLINE_SECONDS,
+    SNAPSHOT_SECONDS,
+    STORAGE_KEY,
+    STORAGE_VERSION,
+    WARN_AFTER_SECONDS,
+)
+from .positions import keep_in_room, locate, polygon_centre, weighted_centre
+
+
+def image_dir(hass: HomeAssistant) -> Path:
+    """The folder the floor plan pictures are in."""
+    return Path(hass.config.path(IMAGE_DIR))
+
+
+def _store(hass: HomeAssistant) -> Store[dict[str, Any]]:
+    return Store(hass, STORAGE_VERSION, STORAGE_KEY, private=True, atomic_writes=True)
+
+
+async def async_remove_all(hass: HomeAssistant) -> None:
+    """Delete everything Room Radar stored."""
+    await _store(hass).async_remove()
+    await hass.async_add_executor_job(lambda: shutil.rmtree(image_dir(hass), ignore_errors=True))
+
+
+class RoomRadar:
+    """The one running instance."""
+
+    def __init__(self, hass: HomeAssistant) -> None:
+        self.hass = hass
+        self._store = _store(hass)
+        self.data: dict[str, Any] = {}
+        self._snapshot: bermuda.Snapshot | None = None
+        self._snapshot_at = float("-inf")
+        self._missing_since: dict[str, float] = {}
+        self._stop: CALLBACK_TYPE | None = None
+
+    async def async_start(self) -> None:
+        stored = await self._store.async_load() or {}
+        self.data = {
+            "salt": stored.get("salt") or token_hex(16),
+            "plans": stored.get("plans", {}),
+            "people": stored.get("people", {}),
+            "proxies": stored.get("proxies", {}),
+            "previous_calibration": stored.get("previous_calibration"),
+        }
+        if not stored:
+            await self.async_save()
+        self._stop = async_track_time_interval(
+            self.hass, self.async_check_proxies, timedelta(seconds=CHECK_INTERVAL_SECONDS)
+        )
+
+    @callback
+    def async_stop(self) -> None:
+        if self._stop:
+            self._stop()
+            self._stop = None
+        for proxy in self.data.get("proxies", {}):
+            ir.async_delete_issue(self.hass, DOMAIN, f"proxy_offline_{proxy}")
+
+    async def async_save(self) -> None:
+        await self._store.async_save(self.data)
+
+    def key(self, address: str) -> str:
+        """A name for an address that gives nothing away.
+
+        Bermuda's address for a phone can be the secret that identifies it (its IRK), and only administrators may
+        read addresses from Bermuda, so the panel gets these instead.
+        """
+        return blake2b(address.lower().encode(), key=bytes.fromhex(self.data["salt"]), digest_size=8).hexdigest()
+
+    # Reading Bermuda
+
+    async def async_snapshot(self) -> bermuda.Snapshot | None:
+        """Bermuda's readings, at most a second old. Remembers every proxy it sees."""
+        if monotonic() - self._snapshot_at > SNAPSHOT_SECONDS:
+            self._snapshot = await bermuda.async_read(self.hass)
+            self._snapshot_at = monotonic()
+            await self._async_remember_proxies()
+        return self._snapshot
+
+    async def _async_remember_proxies(self) -> None:
+        # Home Assistant drops a proxy that disconnects, and Bermuda with it. Without this list nobody would know
+        # that it should be there.
+        changed = False
+        for scanner in self._snapshot.scanners.values() if self._snapshot else ():
+            known = {
+                "address": scanner.address,
+                "name": scanner.name,
+                "area_id": scanner.area_id,
+                "device_id": scanner.device_id,
+                "macs": sorted(scanner.macs),
+            }
+            if self.data["proxies"].get(self.key(scanner.address)) != known:
+                self.data["proxies"][self.key(scanner.address)] = known
+                changed = True
+        if changed:
+            await self.async_save()
+
+    def proxy_online(self, proxy: str) -> bool:
+        address = self.data["proxies"][proxy]["address"]
+        scanner = self._snapshot.scanners.get(address) if self._snapshot else None
+        return scanner is not None and scanner.age is not None and scanner.age < OFFLINE_SECONDS
+
+    async def async_check_proxies(self, _now: datetime | None = None) -> None:
+        """Raise a repair for a proxy that stays offline, and clear it when it returns."""
+        if await self.async_snapshot() is None:
+            return  # Bermuda itself is not running, which says nothing about the proxies
+        now = monotonic()
+        for proxy, known in self.data["proxies"].items():
+            issue = f"proxy_offline_{proxy}"
+            if self.proxy_online(proxy):
+                self._missing_since.pop(proxy, None)
+                ir.async_delete_issue(self.hass, DOMAIN, issue)
+            elif now - self._missing_since.setdefault(proxy, now) >= WARN_AFTER_SECONDS:
+                ir.async_create_issue(
+                    self.hass,
+                    DOMAIN,
+                    issue,
+                    is_fixable=False,
+                    severity=ir.IssueSeverity.WARNING,
+                    translation_key="proxy_offline",
+                    translation_placeholders={"name": known["name"]},
+                )
+
+    async def async_forget_proxy(self, proxy: str) -> None:
+        """Drop a proxy from the list and the plans."""
+        self.data["proxies"].pop(proxy, None)
+        for plan in self.data["plans"].values():
+            plan["proxies"].pop(proxy, None)
+        self._missing_since.pop(proxy, None)
+        ir.async_delete_issue(self.hass, DOMAIN, f"proxy_offline_{proxy}")
+        await self.async_save()
+
+    # What the panel shows
+
+    def area_floor(self, area_id: str | None) -> str | None:
+        area = ar.async_get(self.hass).async_get_area(area_id) if area_id else None
+        if area is None:
+            return None
+        return area.floor_id or NO_FLOOR
+
+    def describe(self) -> dict[str, Any]:
+        """The setup: floors, areas, plans and names."""
+        areas = [
+            {"id": a.id, "name": a.name, "floor_id": a.floor_id or NO_FLOOR}
+            for a in ar.async_get(self.hass).async_list_areas()
+        ]
+        floors = [
+            {"id": f.floor_id, "name": f.name, "level": f.level}
+            for f in fr.async_get(self.hass).async_list_floors()
+        ]
+        floors.sort(key=lambda f: (f["level"] if f["level"] is not None else 0, f["name"]))
+        known_areas = {p["area_id"] for p in self.data["proxies"].values()}
+        if (
+            not floors
+            or NO_FLOOR in self.data["plans"]
+            or any(a["floor_id"] == NO_FLOOR and a["id"] in known_areas for a in areas)
+        ):
+            floors.append({"id": NO_FLOOR, "name": "Home" if not floors else "No floor", "level": None})
+        return {
+            "floors": floors,
+            "areas": sorted(areas, key=lambda a: a["name"].casefold()),
+            "plans": self.data["plans"],
+            "people": self.data["people"],
+            "bermuda": self.bermuda_status(),
+            "can_undo_calibration": self.data["previous_calibration"] is not None,
+        }
+
+    def bermuda_status(self) -> str:
+        if bermuda.async_entry(self.hass):
+            return "ok"
+        return "not_loaded" if self.hass.config_entries.async_entries(BERMUDA_DOMAIN) else "missing"
+
+    async def async_live(self) -> dict[str, Any]:
+        """Who is where, and how the proxies are."""
+        snapshot = await self.async_snapshot()
+        return {
+            "bermuda": self.bermuda_status(),
+            "people": [self._person(t) for t in snapshot.tracked] if snapshot else [],
+            "proxies": [self._proxy(p) for p in self.data["proxies"]],
+        }
+
+    def _person(self, tracked: bermuda.Tracked) -> dict[str, Any]:
+        key = self.key(tracked.address)
+        custom = self.data["people"].get(key, {})
+        fresh = sorted(
+            (r for r in tracked.readings if r.distance is not None and r.age < FRESH_SECONDS),
+            key=lambda r: r.distance or 0,
+        )
+        return {
+            "id": key,
+            "name": custom.get("name") or tracked.name,
+            "bermuda_name": tracked.name,
+            "hidden": bool(custom.get("hidden")),
+            "home": tracked.home,
+            "area_id": tracked.area_id if tracked.home else None,
+            "distance": tracked.distance if tracked.home else None,
+            "age": tracked.age,
+            "readings": [
+                {"proxy": self.key(r.proxy), "distance": round(r.distance or 0, 2), "rssi": r.rssi} for r in fresh
+            ],
+            "position": self._position(tracked, fresh) if tracked.home else None,
+        }
+
+    def _proxy_floor(self, proxy: str) -> str | None:
+        for floor, plan in self.data["plans"].items():
+            if proxy in plan["proxies"]:
+                return floor
+        return self.area_floor(self.data["proxies"].get(proxy, {}).get("area_id"))
+
+    def _position(self, tracked: bermuda.Tracked, fresh: list[bermuda.Reading]) -> dict[str, Any] | None:
+        """A point on a plan. The room is always Bermuda's, so the plan never disagrees with its sensors."""
+        floor = self.area_floor(tracked.area_id)
+        if floor is None and fresh:
+            floor = self._proxy_floor(self.key(fresh[0].proxy))
+        plan = self.data["plans"].get(floor)
+        if plan is None:
+            return None
+        # Proxies on another floor are left out: their distance goes through a ceiling, not along the plan.
+        anchors = [
+            (spot["x"], spot["y"], r.distance or 0)
+            for r in fresh
+            if (spot := plan["proxies"].get(self.key(r.proxy)))
+        ]
+        scale = plan.get("metres_per_px")
+        point = None
+        if anchors and scale:
+            x, y = locate([(x * scale, y * scale, d) for x, y, d in anchors])
+            point = (x / scale, y / scale)
+        elif anchors:
+            point = weighted_centre(anchors)
+        rooms = [r["points"] for r in plan["rooms"] if tracked.area_id and r.get("area_id") == tracked.area_id]
+        if rooms:
+            if point is None:
+                point = polygon_centre(rooms[0])
+            else:
+                x, y = point
+                options = [keep_in_room(point, room) for room in rooms]
+                point = min(options, key=lambda p: (p[0] - x) ** 2 + (p[1] - y) ** 2)
+        if point is None:
+            return None
+        return {
+            "floor_id": floor,
+            "x": round(max(0, min(plan["width"], point[0])), 1),
+            "y": round(max(0, min(plan["height"], point[1])), 1),
+            # How the point was found: from distances, or only that it is in this room or near this proxy.
+            "exact": bool(scale and len(anchors) >= 3),
+        }
+
+    def _proxy(self, proxy: str) -> dict[str, Any]:
+        known = self.data["proxies"][proxy]
+        scanner = self._snapshot.scanners.get(known["address"]) if self._snapshot else None
+        return {
+            "id": proxy,
+            "name": known["name"],
+            "area_id": known["area_id"],
+            "floor_id": self._proxy_floor(proxy),
+            # Not known while Bermuda is not running.
+            "online": self.proxy_online(proxy) if self._snapshot else None,
+            "age": scanner.age if scanner else None,
+            **self._proxy_sensors(known),
+        }
+
+    def _proxy_sensors(self, known: Mapping[str, Any]) -> dict[str, Any]:
+        """Wi-Fi signal and uptime, from the sensors on the proxy's own device."""
+        devices = dr.async_get(self.hass)
+        ids = {known["device_id"]} if known.get("device_id") else set()
+        for mac in known["macs"]:
+            # Bluetooth addresses are registered in capitals, network ones in small letters.
+            connections = {(dr.CONNECTION_NETWORK_MAC, mac), (dr.CONNECTION_BLUETOOTH, mac.upper())}
+            ids.update(device.id for device in devices.async_get_devices(connections=connections))
+        found: dict[str, Any] = {"wifi": None, "wifi_entity": None, "uptime": None, "uptime_entity": None}
+        entities = er.async_get(self.hass)
+        for device_id in ids:
+            for entity in er.async_entries_for_device(entities, device_id):
+                if entity.domain != "sensor" or entity.platform == BERMUDA_DOMAIN:
+                    continue
+                state = self.hass.states.get(entity.entity_id)
+                if state is None:
+                    continue
+                kind = entity.device_class or entity.original_device_class
+                names = f"{entity.entity_id} {entity.unique_id}".lower()
+                if kind == "signal_strength" and found["wifi_entity"] is None:
+                    found["wifi_entity"] = entity.entity_id
+                    found["wifi"] = _float(state.state)
+                elif "uptime" in names and found["uptime_entity"] is None:
+                    found["uptime_entity"] = entity.entity_id
+                    found["uptime"] = _uptime(state.state, state.attributes.get("unit_of_measurement"))
+        return found
+
+
+def _float(value: str) -> float | None:
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def _uptime(value: str, unit: str | None) -> float | None:
+    """Seconds since the proxy started, from a sensor that counts up or one that gives the start time."""
+    if value in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        return None
+    if (number := _float(value)) is not None:
+        return number * {"ms": 0.001, "min": 60, "h": 3600, "d": 86400}.get(unit or "s", 1)
+    if started := dt_util.parse_datetime(value):
+        return max(0.0, (dt_util.utcnow() - dt_util.as_utc(started)).total_seconds())
+    return None

@@ -1,0 +1,32 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add Room Radar",
+        "description": "Adds a Room Radar item to the sidebar. It uses the phones and Bluetooth proxies that Bermuda already tracks. You set up floor plans and calibration in the panel itself."
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Room Radar is already set up.",
+      "bermuda_missing": "Bermuda isn't set up yet. Add the Bermuda BLE Trilateration integration first, then come back."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Sidebar",
+        "data": {
+          "sidebar_title": "Sidebar title",
+          "sidebar_icon": "Sidebar icon",
+          "require_admin": "Only show to administrators"
+        }
+      }
+    }
+  },
+  "issues": {
+    "proxy_offline": {
+      "title": "Bluetooth proxy {name} is offline",
+      "description": "Room Radar has heard nothing from the Bluetooth proxy {name} for several minutes, so rooms near it may be wrong. Check its power and Wi-Fi. If you removed it for good, open Room Radar, go to Proxies and choose Forget."
+    }
+  }
+}

@@ -1,0 +1,39 @@
+"""Constants for Room Radar."""
+
+from __future__ import annotations
+
+DOMAIN = "room_radar"
+BERMUDA_DOMAIN = "bermuda"
+
+PANEL_URL_PATH = "room-radar"
+PANEL_ELEMENT = "room-radar-panel"
+PANEL_STATIC_URL = f"/{DOMAIN}/{PANEL_ELEMENT}.js"
+
+CONF_SIDEBAR_TITLE = "sidebar_title"
+CONF_SIDEBAR_ICON = "sidebar_icon"
+CONF_REQUIRE_ADMIN = "require_admin"
+
+DEFAULT_SIDEBAR_TITLE = "Room Radar"
+DEFAULT_SIDEBAR_ICON = "mdi:radar"
+DEFAULT_REQUIRE_ADMIN = False
+
+STORAGE_KEY = DOMAIN
+STORAGE_VERSION = 1
+IMAGE_DIR = DOMAIN  # in the configuration folder, so Home Assistant's backups include it
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+# Areas that are on no floor share this plan, so a home without floors still works.
+NO_FLOOR = "_home"
+
+FRESH_SECONDS = 30  # a reading older than this says nothing about where someone is now
+OFFLINE_SECONDS = 120  # a proxy that has heard nothing at all for this long counts as offline
+WARN_AFTER_SECONDS = 300  # how long it must stay offline before a repair is raised
+CHECK_INTERVAL_SECONDS = 60
+SNAPSHOT_SECONDS = 1.0  # several open panels share one read of Bermuda
+
+# Bermuda's option names and defaults (custom_components/bermuda/const.py).
+BERMUDA_ATTENUATION = "attenuation"
+BERMUDA_REF_POWER = "ref_power"
+BERMUDA_RSSI_OFFSETS = "rssi_offsets"
+BERMUDA_DEFAULT_ATTENUATION = 3.0
+BERMUDA_DEFAULT_REF_POWER = -55.0

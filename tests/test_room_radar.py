@@ -1,0 +1,358 @@
+"""Setup, what the panel is told, proxy warnings, and saving calibration."""
+
+from time import monotonic
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+from homeassistant import config_entries
+from homeassistant.components.http import KEY_HASS, KEY_HASS_USER
+from homeassistant.core import HomeAssistant
+from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.exceptions import Unauthorized
+from homeassistant.helpers import device_registry as dr
+from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
+from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+from custom_components.room_radar import websocket_api as ws
+from custom_components.room_radar.const import DOMAIN
+from custom_components.room_radar.http_api import PlanImageView, image_type
+from custom_components.room_radar.manager import _uptime
+
+from .conftest import ATTIC, DEN, HALL, PHONE, STUDY, advert, phone, scanner
+
+
+class Connection:
+    """Collects what a WebSocket command answers."""
+
+    def __init__(self, admin: bool = True) -> None:
+        self.user = SimpleNamespace(is_admin=admin)
+        self.result = None
+        self.error: str | None = None
+
+    def send_result(self, _id, result=None) -> None:
+        self.result = result
+
+    def send_error(self, _id, code, _message, **_kwargs) -> None:
+        self.error = code
+
+
+async def call(hass: HomeAssistant, command, *, admin: bool = True, **fields) -> Connection:
+    """Check a message against the command's schema and run it."""
+    connection = Connection(admin)
+    msg = {"id": 1, "type": command._ws_command, **fields}
+    if command._ws_schema:  # False for a command that takes nothing
+        msg = command._ws_schema(msg)
+    command(hass, connection, msg)
+    await hass.async_block_till_done()
+    return connection
+
+
+def _plan(radar, floor_id: str, **fields) -> dict:
+    """A 1000 by 1000 picture at 1 cm per pixel, as if it had been uploaded."""
+    plan = {
+        "image": "x.png", "content_type": "image/png", "width": 1000, "height": 1000,
+        "metres_per_px": 0.01, "rooms": [], "proxies": {}, **fields,
+    }
+    radar.data["plans"][floor_id] = plan
+    return plan
+
+
+def _downstairs(radar, home, **fields) -> dict:
+    spots = {HALL: (0, 0), STUDY: (600, 0), DEN: (0, 500)}
+    return _plan(
+        radar, "down",
+        proxies={radar.key(a): {"x": x, "y": y} for a, (x, y) in spots.items()},
+        rooms=[
+            {"id": "r1", "name": "Hall", "area_id": home["Hall"], "points": [[0, 0], [300, 0], [300, 500], [0, 500]]},
+            {"id": "r2", "name": "Study", "area_id": home["Study"], "points": [[300, 0], [600, 0], [600, 500], [300, 500]]},
+        ],
+        **fields,
+    )
+
+
+# Setting up
+
+
+async def test_flow_needs_bermuda(hass: HomeAssistant) -> None:
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+    assert result["type"] is FlowResultType.ABORT
+    assert result["reason"] == "bermuda_missing"
+
+
+async def test_flow_creates_entry(hass: HomeAssistant, bermuda) -> None:
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": config_entries.SOURCE_USER})
+    assert result["type"] is FlowResultType.FORM
+    with patch("custom_components.room_radar.async_setup_entry", return_value=True):
+        result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+async def test_reload_and_remove(hass: HomeAssistant, radar, tmp_path) -> None:
+    (tmp_path / DOMAIN).mkdir()
+    (tmp_path / DOMAIN / "x.png").write_bytes(b"x")
+    salt = radar.data["salt"]
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    assert hass.data[DOMAIN]["radar"].data["salt"] == salt
+    await hass.config_entries.async_remove(entry.entry_id)
+    assert not (tmp_path / DOMAIN).exists()
+    assert (await call(hass, ws.ws_live)).error == "not_running"
+
+
+# Who is where
+
+
+async def test_person_is_placed_from_distances(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home)
+    # At (2, 1) metres. The attic proxy reads near, through the ceiling, and must not count.
+    bermuda.dump[PHONE] = phone(
+        home["Hall"], [advert(HALL, 2.236), advert(STUDY, 4.123), advert(DEN, 4.472), advert(ATTIC, 0.5)]
+    )
+    live = (await call(hass, ws.ws_live)).result
+    [person] = live["people"]
+    assert person["name"] == "Test Phone"
+    assert person["area_id"] == home["Hall"]
+    position = person["position"]
+    assert position["floor_id"] == "down" and position["exact"]
+    assert (position["x"], position["y"]) == (pytest.approx(200, abs=15), pytest.approx(100, abs=15))
+    assert PHONE not in str(live) and HALL not in str(live)  # addresses stay in the backend
+
+
+async def test_position_stays_in_the_room_bermuda_chose(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home)
+    bermuda.dump[PHONE] = phone(home["Study"], [advert(HALL, 2.236), advert(STUDY, 4.123), advert(DEN, 4.472)])
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    assert 300 <= person["position"]["x"] <= 600
+
+
+async def test_old_readings_and_no_scale(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home, metres_per_px=None)
+    bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 1), advert(STUDY, 0.4, age=300)])
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    assert len(person["readings"]) == 1
+    assert not person["position"]["exact"]
+
+
+async def test_in_no_room_shows_near_the_nearest_proxy(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home)
+    bermuda.dump[PHONE] = phone(None, [advert(DEN, 8)])
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    assert person["area_id"] is None
+    assert (person["position"]["x"], person["position"]["y"]) == (0, 500)
+
+
+async def test_away(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home)
+    bermuda.dump[PHONE] = phone(home["Hall"], [], zone="not_home")
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    assert not person["home"] and person["area_id"] is None and person["position"] is None
+
+
+async def test_only_the_newest_address_of_a_phone_counts(hass: HomeAssistant, radar, bermuda, home) -> None:
+    bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 9, age=20), advert(HALL, 1.2, age=1)])
+    bermuda.dump["source"] = {**phone(home["Hall"], []), "address": "bb:00:00:00:00:09", "create_sensor": False}
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    assert [r["distance"] for r in person["readings"]] == [1.2]
+
+
+async def test_bermuda_stopped(hass: HomeAssistant, radar, bermuda) -> None:
+    hass.services.async_remove("bermuda", "dump_devices")
+    live = (await call(hass, ws.ws_live)).result
+    assert live["people"] == []
+    assert {p["online"] for p in live["proxies"]} == {None}
+
+
+# Changing things
+
+
+async def test_only_administrators_change_things(hass: HomeAssistant, radar) -> None:
+    for command, fields in (
+        (ws.ws_save_plan, {"floor_id": "down", "plan": {"metres_per_px": None, "rooms": [], "proxies": {}}}),
+        (ws.ws_delete_plan, {"floor_id": "down"}),
+        (ws.ws_save_person, {"person": "x", "name": "", "hidden": False}),
+        (ws.ws_forget_proxy, {"proxy": "x"}),
+        (ws.ws_sample, {"person": "x", "proxy": "x"}),
+        (ws.ws_calibration, {}),
+        (ws.ws_propose, {"person": "x", "one_metre": {}}),
+        (ws.ws_save_calibration, {"ref_power": -70, "attenuation": 3, "offsets": {}}),
+        (ws.ws_undo_calibration, {}),
+    ):
+        with pytest.raises(Unauthorized):
+            await call(hass, command, admin=False, **fields)
+    assert (await call(hass, ws.ws_config, admin=False)).error is None
+
+
+async def test_a_proxy_is_only_on_one_plan(hass: HomeAssistant, radar, home) -> None:
+    _downstairs(radar, home)
+    _plan(radar, "up")
+    hall = radar.key(HALL)
+    result = await call(
+        hass, ws.ws_save_plan, floor_id="up",
+        plan={"metres_per_px": 0.02, "rooms": [], "proxies": {hall: {"x": 5, "y": 6}}},
+    )
+    assert hall in result.result["up"]["proxies"] and hall not in result.result["down"]["proxies"]
+    assert result.result["up"]["image"] == "x.png"
+
+
+async def test_names(hass: HomeAssistant, radar, bermuda, home) -> None:
+    bermuda.dump[PHONE] = phone(home["Hall"], [])
+    await call(hass, ws.ws_save_person, person=radar.key(PHONE), name=" Alex ", hidden=True)
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    assert person["name"] == "Alex" and person["hidden"]
+
+
+async def test_floors_come_lowest_first(hass: HomeAssistant, radar) -> None:
+    config = (await call(hass, ws.ws_config)).result
+    assert [f["name"] for f in config["floors"]] == ["Down", "Up"]
+    assert config["bermuda"] == "ok"
+
+
+def test_picture_types() -> None:
+    assert image_type(b"\x89PNG\r\n\x1a\n....") == ("png", "image/png")
+    assert image_type(b"RIFF1234WEBP") == ("webp", "image/webp")
+    assert image_type(b"<svg onload=...>") is None
+
+
+# Proxies
+
+
+async def test_offline_proxy_is_remembered_and_warned_about(hass: HomeAssistant, radar, bermuda, home) -> None:
+    del bermuda.dump[DEN]
+    issue = (DOMAIN, f"proxy_offline_{radar.key(DEN)}")
+    issues = ir.async_get(hass)
+    now = monotonic()
+    with patch("custom_components.room_radar.manager.monotonic", return_value=now + 60):
+        await radar.async_check_proxies()
+    assert issues.async_get_issue(*issue) is None  # it may only be restarting
+    with patch("custom_components.room_radar.manager.monotonic", return_value=now + 420):
+        await radar.async_check_proxies()
+    assert issues.async_get_issue(*issue)
+    live = (await call(hass, ws.ws_live)).result
+    assert {p["name"]: p["online"] for p in live["proxies"]}["Den proxy"] is False
+    bermuda.dump[DEN] = scanner(DEN, "Den proxy", home["Den"])
+    radar._snapshot_at = 0
+    await radar.async_check_proxies()
+    assert issues.async_get_issue(*issue) is None
+
+
+async def test_forget_proxy(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home)
+    del bermuda.dump[DEN]
+    await call(hass, ws.ws_forget_proxy, proxy=radar.key(DEN))
+    live = (await call(hass, ws.ws_live)).result
+    assert "Den proxy" not in {p["name"] for p in live["proxies"]}
+    assert radar.key(DEN) not in radar.data["plans"]["down"]["proxies"]
+
+
+async def test_wifi_and_uptime_come_from_the_proxys_device(hass: HomeAssistant, radar) -> None:
+    entry = MockConfigEntry(domain="esphome", data={})
+    entry.add_to_hass(hass)
+    device = dr.async_get(hass).async_get_or_create(
+        config_entry_id=entry.entry_id, connections={(dr.CONNECTION_NETWORK_MAC, HALL)}
+    )
+    entities = er.async_get(hass)
+    for unique, kind, value, unit in (
+        ("wifi", "signal_strength", "-61", "dBm"), ("uptime", "duration", "7200", "s"),
+    ):
+        entity = entities.async_get_or_create(
+            "sensor", "esphome", f"hall-{unique}", device_id=device.id, original_device_class=kind,
+            suggested_object_id=f"hall_{unique}",
+        )
+        hass.states.async_set(entity.entity_id, value, {"unit_of_measurement": unit})
+    live = (await call(hass, ws.ws_live)).result
+    [hall] = [p for p in live["proxies"] if p["name"] == "Hall proxy"]
+    assert hall["wifi"] == -61 and hall["uptime"] == 7200
+
+
+def test_uptime_units() -> None:
+    assert _uptime("2", "h") == 7200
+    assert _uptime("2020-01-01T00:00:00+00:00", None) > 1e8
+    assert _uptime("unavailable", "s") is None
+
+
+# Calibration
+
+
+async def test_sample(hass: HomeAssistant, radar, bermuda, home) -> None:
+    bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 1, rssi=-66)])
+    result = await call(hass, ws.ws_sample, person=radar.key(PHONE), proxy=radar.key(HALL))
+    assert [r for _, r in result.result["samples"]] == [-66, -68]
+    result = await call(hass, ws.ws_sample, person=radar.key(PHONE), proxy=radar.key(DEN))
+    assert result.result["samples"] == []
+
+
+async def test_propose_saves_nothing(hass: HomeAssistant, radar, bermuda, home) -> None:
+    bermuda.dump[PHONE] = phone(home["Hall"], [])
+    before = dict(bermuda.entry.options)
+    everyone = {radar.key(a): r for a, r in ((HALL, -72), (STUDY, -70), (DEN, -66), (ATTIC, -70))}
+    result = (await call(hass, ws.ws_propose, person=radar.key(PHONE), one_metre=everyone)).result
+    assert result["proposed"]["offsets"][radar.key(HALL)] == 2
+    assert result["current"]["offsets"] == {radar.key(HALL): -4}
+    assert dict(bermuda.entry.options) == before
+
+
+async def test_save_and_undo_calibration(hass: HomeAssistant, radar, bermuda) -> None:
+    stranger = "ff:00:00:00:00:09"
+    options = {**bermuda.entry.options, "rssi_offsets": {HALL: -4, stranger: -9}}
+    hass.config_entries.async_update_entry(bermuda.entry, options=options)
+    await call(
+        hass, ws.ws_save_calibration, ref_power=-68, attenuation=3.1,
+        offsets={radar.key(HALL): 1, radar.key(DEN): 3, "unknown": 5},
+    )
+    assert dict(bermuda.entry.options) == {
+        "ref_power": -68, "attenuation": 3.1, "smoothing_samples": 25,
+        "rssi_offsets": {HALL: 1, DEN: 3, stranger: -9},
+    }
+    await call(hass, ws.ws_undo_calibration)
+    assert dict(bermuda.entry.options) == options
+    await call(hass, ws.ws_undo_calibration)
+    assert bermuda.entry.options["ref_power"] == -68
+
+
+async def test_undo_with_nothing_saved(hass: HomeAssistant, radar) -> None:
+    assert (await call(hass, ws.ws_undo_calibration)).error == "not_found"
+
+
+# Pictures
+
+
+class Request(dict):
+    """An upload, as far as the view looks at it."""
+
+    def __init__(self, hass: HomeAssistant, data: bytes, *, admin: bool = True, **query) -> None:
+        super().__init__({KEY_HASS_USER: SimpleNamespace(is_admin=admin)})
+        self.app = {KEY_HASS: hass}
+        self.query = query
+
+        async def chunks(_size):
+            yield data
+
+        self.content = SimpleNamespace(iter_chunked=chunks)
+
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 50
+
+
+async def test_upload(hass: HomeAssistant, radar, tmp_path) -> None:
+    view = PlanImageView()
+    with pytest.raises(Unauthorized):
+        await view.post(Request(hass, PNG, admin=False, width="100", height="50"), "down")
+    size = {"width": "100", "height": "50"}
+    assert (await view.post(Request(hass, PNG, **size), "../down")).status == 404
+    assert (await view.post(Request(hass, PNG), "down")).status == 400
+    assert (await view.post(Request(hass, b"<svg>", **size), "down")).status == 415
+    assert (await view.post(Request(hass, PNG + b"0" * 11_000_000, **size), "down")).status == 413
+    assert not radar.data["plans"]
+    assert (await view.post(Request(hass, PNG, **size), "down")).status == 200
+    assert len(list((tmp_path / DOMAIN).iterdir())) == 1
+
+
+async def test_replacing_the_picture_keeps_the_plan(hass: HomeAssistant, radar, home, tmp_path) -> None:
+    _downstairs(radar, home)
+    await PlanImageView().post(Request(hass, PNG, width="2000", height="2000"), "down")
+    plan = radar.data["plans"]["down"]
+    assert plan["metres_per_px"] == 0.005
+    assert plan["proxies"][radar.key(STUDY)] == {"x": 1200, "y": 0}
+    assert plan["rooms"][0]["points"][2] == [600, 1000]

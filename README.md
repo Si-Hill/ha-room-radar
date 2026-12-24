@@ -1,2 +1,48 @@
-# ha-room-radar
-Home Assistant Room Location made easy (built on Bermuda)
+# Room Radar
+
+Home Assistant room location made easy, built on [Bermuda](https://github.com/agittins/bermuda).
+
+Room Radar adds a page to the Home Assistant sidebar that shows who is in which room. Bermuda does the tracking, with the Bluetooth proxies you already have. Room Radar adds the parts that make it easy to set up and to look at:
+
+| Page | What it does |
+| --- | --- |
+| **Live** | A floor plan for each floor with everyone on it, and a list of who is where, with the distance to each proxy. |
+| **Floor plans** | Upload a picture of a floor, tap two points to set its scale, drag to mark the rooms, and place your proxies. |
+| **Proxies** | Whether each proxy is online, its Wi-Fi signal and how long it has been running. Home Assistant shows a repair if one stays offline for five minutes. |
+| **Calibration** | A wizard that measures each proxy with your phone, shows the old and new values, and saves them to Bermuda. One button goes back. |
+
+![The Live page with a made-up house](docs/live.jpg)
+
+## What you need
+
+- Home Assistant 2026.10 or newer
+- Bermuda, set up and tracking at least one phone
+- Your rooms as areas in Home Assistant, on floors, with each proxy in its area
+
+## Install
+
+1. In HACS, open the menu, choose **Custom repositories**, and add `Si-Hill/ha-room-radar` as an **Integration**.
+2. Install **Room Radar** and restart Home Assistant.
+3. Go to **Settings → Devices & services → Add integration → Room Radar**.
+
+Then open **Room Radar** in the sidebar. The Live page lists what is left to set up.
+
+## Good to know
+
+- **The room always comes from Bermuda**, so Room Radar never disagrees with Bermuda's own sensors. The spot inside the room is an estimate from the distances. It needs a scale and at least three proxies on that floor. Otherwise people are shown in their room, near the closest proxy, with a ring around them.
+- **Proxies on another floor are left out** when working out the spot, because their distance goes through the ceiling.
+- **Calibration is measured with one phone.** Another model can be a few decibels stronger or weaker. Bermuda has a reference power setting on each phone's device for that.
+- **Calibration changes only three of Bermuda's settings**: the reference power, the attenuation and the offset of each proxy. The reference power changes only if you measure every proxy. Bermuda has no official way for another integration to save these, so Room Radar updates Bermuda's options through Home Assistant, as Bermuda's own settings page does. A future version of Bermuda could change that.
+- **Who can see it:** any signed-in user can see the Live and Proxies pages. Only administrators can change anything. The integration's options can limit the whole page to administrators.
+- **Your data stays in Home Assistant.** Plans are in the `room_radar` folder of your configuration, and are in its backups. Nothing is loaded from or sent to the internet. Removing the integration deletes the plans and leaves Bermuda as it is.
+
+Room Radar is not affiliated with Bermuda.
+
+## Development
+
+```
+pip install pytest-homeassistant-custom-component
+pytest
+```
+
+The panel is one plain JavaScript file without a build step: `custom_components/room_radar/frontend/room-radar-panel.js`.

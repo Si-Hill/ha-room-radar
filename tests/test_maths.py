@@ -1,0 +1,90 @@
+"""Positions and calibration values."""
+
+from math import dist, log10
+
+import pytest
+
+from custom_components.room_radar.calibration import propose
+from custom_components.room_radar.positions import in_polygon, keep_in_room, locate, polygon_centre
+
+SQUARE = [(0, 0), (4, 0), (4, 4), (0, 4)]
+L_SHAPE = [(0, 0), (6, 0), (6, 1), (1, 1), (1, 6), (0, 6)]
+
+
+@pytest.mark.parametrize("person", [(1, 1), (3, 2), (5, 4), (0.5, 4.5)])
+def test_locate_finds_the_point_that_fits(person) -> None:
+    proxies = [(0, 0), (6, 0), (0, 5), (6, 5)]
+    x, y = locate([(px, py, dist(person, (px, py))) for px, py in proxies])
+    assert dist((x, y), person) < 0.15
+
+
+def test_locate_copes_with_a_line_of_proxies_and_with_nonsense() -> None:
+    x, y = locate([(0, 0, 2), (2, 0, 1), (4, 0, 3)])
+    assert -2 <= x <= 6 and abs(y) <= 2
+    x, y = locate([(0, 0, 30), (1, 0, 40), (0, 1, 50)])
+    assert abs(x) <= 31 and abs(y) <= 31
+
+
+def test_two_proxies_give_a_point_between_them_nearer_the_near_one() -> None:
+    x, y = locate([(0, 0, 1), (4, 0, 3)])
+    assert 0 < x < 2 and y == 0
+
+
+def test_rooms() -> None:
+    assert polygon_centre(SQUARE) == pytest.approx((2, 2))
+    assert in_polygon((1, 1), SQUARE) and not in_polygon((5, 1), SQUARE)
+    assert keep_in_room((1, 1), SQUARE) == (1, 1)
+    assert in_polygon(keep_in_room((9, 2), SQUARE), SQUARE)
+    x, y = keep_in_room((5, 5), L_SHAPE)
+    assert in_polygon((x, y), L_SHAPE) or min(abs(x - 1), abs(y - 1)) < 1e-6
+
+
+def _propose(one_metre, walk=(), **kwargs):
+    return propose(
+        one_metre,
+        walk,
+        **{"ref_power": -55, "attenuation": 3.0, "offsets": {}, "all_measured": True, **kwargs},
+    )
+
+
+def _metres(rssi, offset, ref, attenuation):
+    return 10 ** ((ref - (rssi + offset)) / (10 * attenuation))
+
+
+def test_every_proxy_reads_one_metre_afterwards() -> None:
+    measured = {"a": -68.0, "b": -75.0, "c": -61.0}
+    result = _propose(measured)
+    assert result.ref_power == -68
+    for proxy, rssi in measured.items():
+        assert _metres(rssi, result.offsets[proxy], result.ref_power, result.attenuation) == pytest.approx(1)
+
+
+def test_measuring_some_proxies_leaves_the_others_alone() -> None:
+    result = _propose({"a": -72.0}, ref_power=-70, offsets={"a": 0, "b": -4}, all_measured=False)
+    assert result.ref_power == -70
+    assert result.offsets == {"a": 2, "b": -4}
+
+
+def test_a_phone_with_its_own_ref_power_is_measured_against_that() -> None:
+    result = _propose({"a": -72.0}, ref_power=-70, phone_ref_power=-60)
+    assert result.ref_power == -70
+    assert result.offsets == {"a": 12}
+
+
+def test_attenuation_from_a_known_distance() -> None:
+    rssi = -70 - 10 * 3.4 * log10(5)
+    result = _propose({"a": -70.0}, [{"proxy": "a", "distance": 5, "rssi": rssi}])
+    assert result.attenuation == 3.4
+    assert not result.warnings
+
+
+def test_an_impossible_attenuation_is_not_used() -> None:
+    result = _propose({"a": -70.0}, [{"proxy": "a", "distance": 5, "rssi": -65}])
+    assert result.attenuation == 3.0
+    assert result.warnings == ["attenuation_unlikely"]
+    # One metre says nothing about attenuation, and must not divide by zero.
+    assert _propose({"a": -70.0}, [{"proxy": "a", "distance": 1, "rssi": -80}]).attenuation == 3.0
+
+
+def test_a_weak_proxy_is_pointed_out() -> None:
+    assert "large_offset:c" in _propose({"a": -70.0, "b": -70.0, "c": -95.0}).warnings
