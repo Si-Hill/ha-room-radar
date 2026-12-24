@@ -334,7 +334,7 @@ class RoomRadarPanel extends HTMLElement {
 
   /* A dashed circle around each proxy, as far out as it thinks the person is. */
   _drawRanges() {
-    const p = this._ranged(), ranges = (p?.area_id && p.ranges) || [];
+    const p = this._ranged(), ranges = ((p?.area_id || p?.guess) && p.ranges) || [];
     for (const map of this._main.querySelectorAll(".map:not(.editing)")) {
       const plan = this._plan(map.dataset.floor), group = map.querySelector(".ranges"), marks = map.querySelector(".rangemarks");
       if (!plan || !group) continue;
@@ -363,7 +363,7 @@ class RoomRadarPanel extends HTMLElement {
     if (!hint) return;
     const name = p && esc(short(p.name));
     const text = !this._ranging ? "" : !p ? "Click a person to see how far away each proxy thinks they are."
-      : !p.home ? `${name} is away.` : !p.area_id ? `${name} isn't near a proxy, so there is nothing to draw.`
+      : !p.home ? `${name} is away.` : !p.area_id && !p.guess ? `${name} isn't near a proxy, so there is nothing to draw.`
       : !p.position ? `There is no plan for the floor ${name} is on.` : !this._plan(p.position.floor_id)?.metres_per_px ? "Set the scale of this plan first."
       : !ranges.length ? `No proxy on the plan hears ${name} right now.`
       : `The ${this._is3d ? "spheres" : "circles"} should meet at or near ${name}. The wider they miss each other, the rougher the spot.${ranges.some((r) => !r.same_floor) ? " Dotted ones are from another floor." : ""}`;
@@ -376,7 +376,7 @@ class RoomRadarPanel extends HTMLElement {
     for (const map of this._main.querySelectorAll(".map:not(.editing)")) {
       const floor = map.dataset.floor, plan = this._plan(floor), layer = map.querySelector(".people");
       if (!plan) continue;
-      const here = this._visible().filter((p) => p.area_id && p.position?.floor_id === floor);
+      const here = this._visible().filter((p) => (p.area_id || p.guess) && p.position?.floor_id === floor);
       const width = map.clientWidth || 600, step = 34;
       const spots = [];
       for (const p of here) {
@@ -405,6 +405,12 @@ class RoomRadarPanel extends HTMLElement {
     }
   }
 
+  // Bermuda's room, or the one without a proxy that Room Radar worked out.
+  _shownRoom(p) {
+    const room = p.guess || p;
+    return room.area_id ? this._areaName(room.area_id) : room.name;
+  }
+
   _drawWho() {
     const box = this._main.querySelector(".who");
     if (!box) return;
@@ -412,11 +418,14 @@ class RoomRadarPanel extends HTMLElement {
     const groups = [];
     for (const floor of this._shownFloors()) {
       const rooms = {};
-      for (const p of people) if (p.home && p.area_id && this._area(p.area_id)?.floor_id === floor.id) (rooms[p.area_id] ||= []).push(p);
-      const names = Object.keys(rooms).sort((a, b) => this._areaName(a).localeCompare(this._areaName(b)));
-      if (names.length) groups.push(`<h3>${esc(floor.name)}</h3>${names.map((id) => `<div class="roomrow"><h4>${esc(this._areaName(id))}</h4>${rooms[id].map((p) => this._whoRow(p)).join("")}</div>`).join("")}`);
+      for (const p of people) {
+        const on = p.guess ? p.position.floor_id : p.area_id && this._area(p.area_id)?.floor_id;
+        if (p.home && on === floor.id) (rooms[this._shownRoom(p)] ||= []).push(p);
+      }
+      const names = Object.keys(rooms).sort((a, b) => a.localeCompare(b));
+      if (names.length) groups.push(`<h3>${esc(floor.name)}</h3>${names.map((id) => `<div class="roomrow"><h4>${esc(id)}</h4>${rooms[id].map((p) => this._whoRow(p)).join("")}</div>`).join("")}`);
     }
-    const unsure = people.filter((p) => p.home && !this._area(p.area_id));
+    const unsure = people.filter((p) => p.home && !p.guess && !this._area(p.area_id));
     const away = people.filter((p) => !p.home);
     if (unsure.length) groups.push(`<h3>Home, not near a proxy</h3><div class="roomrow">${unsure.map((p) => this._whoRow(p)).join("")}</div>`);
     if (away.length) groups.push(`<h3>Away</h3><div class="roomrow">${away.map((p) => this._whoRow(p)).join("")}</div>`);
@@ -434,9 +443,10 @@ class RoomRadarPanel extends HTMLElement {
   _whoRow(p) {
     const open = this._open.has(p.id), nearest = p.readings[0];
     const sub = !p.home ? (p.age == null ? "Not seen yet" : `Last seen ${ago(p.age)}`) : nearest ? `${metres(nearest.distance)} from ${esc(this._proxyName(nearest.proxy))}` : "No recent distance";
+    const worked = p.guess ? " · room worked out from distances" : "";
     const far = Math.max(1, ...p.readings.map((r) => r.distance));
     return `<div class="whorow${p.home ? "" : " dim"}${this._ranging && this._rangeFor === p.id ? " ranged" : ""}">
-      <button class="whobtn" data-act="unfold" data-id="${esc(p.id)}" aria-expanded="${open}"><i style="--c:${this._color(p.id)}">${esc(initials(p.name))}</i><span><b>${esc(p.name)}</b><small>${sub}</small></span></button>
+      <button class="whobtn" data-act="unfold" data-id="${esc(p.id)}" aria-expanded="${open}"><i style="--c:${this._color(p.id)}">${esc(initials(p.name))}</i><span><b>${esc(p.name)}</b><small>${sub}${worked}</small></span></button>
       ${this._admin ? `<button class="ic" data-act="person" data-id="${esc(p.id)}" aria-label="Edit ${esc(p.name)}">${icon("edit")}</button>` : ""}
       ${open ? `<div class="dists">${p.readings.length ? p.readings.map((r) => `<div><span>${esc(this._proxyName(r.proxy))}</span><em><s style="width:${((r.distance / far) * 100).toFixed(0)}%"></s></em><b>${metres(r.distance)}</b></div>`).join("") : "No proxy hears this phone right now."}</div>` : ""}</div>`;
   }
@@ -857,7 +867,7 @@ class RoomRadarPanel extends HTMLElement {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    const ranged = this._ranged(), ranges = (ranged?.area_id && ranged.position && ranged.ranges) || [];
+    const ranged = this._ranged(), ranges = ((ranged?.area_id || ranged?.guess) && ranged.position && ranged.ranges) || [];
     const seen = (f) => !this._only || this._only === f.id;
     const marks = [], people = [];
     for (const f of floors) {
@@ -898,7 +908,7 @@ class RoomRadarPanel extends HTMLElement {
         if (strong || range) marks.push({ id, range, x: f.at[0] + p.x * s, y: f.at[1] + p.y * s, z: z + (p.z ?? PROXY_HEIGHT), floor: z });
       }
       for (const p of this._visible()) {
-        if (!p.area_id || p.position?.floor_id !== f.id || !(strong || p === ranged)) continue;
+        if (!(p.area_id || p.guess) || p.position?.floor_id !== f.id || !(strong || p === ranged)) continue;
         const [x, y, up] = this._glide(st, `p${p.id}`, [f.at[0] + p.position.x * s, f.at[1] + p.position.y * s, z + (p.position.height ?? PHONE_HEIGHT)], share);
         people.push({ p, x, y, up, floor: z });
       }

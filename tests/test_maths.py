@@ -5,7 +5,7 @@ from math import dist, log10
 import pytest
 
 from custom_components.room_radar.calibration import propose, propose_phone
-from custom_components.room_radar.positions import Anchor, height_above, in_polygon, keep_in_room, locate, polygon_centre
+from custom_components.room_radar.positions import Anchor, depth_inside, height_above, in_polygon, keep_in_room, locate, polygon_centre
 
 SQUARE = [(0, 0), (4, 0), (4, 4), (0, 4)]
 L_SHAPE = [(0, 0), (6, 0), (6, 1), (1, 1), (1, 6), (0, 6)]
@@ -59,6 +59,7 @@ def test_height_is_found_from_the_distances() -> None:
 
 
 def test_rooms() -> None:
+    assert depth_inside((1, 2), SQUARE) == 1 and depth_inside((5, 2), SQUARE) == -1
     assert polygon_centre(SQUARE) == pytest.approx((2, 2))
     assert in_polygon((1, 1), SQUARE) and not in_polygon((5, 1), SQUARE)
     assert keep_in_room((1, 1), SQUARE) == (1, 1)

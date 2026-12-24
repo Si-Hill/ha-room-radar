@@ -178,6 +178,28 @@ async def test_spot_is_steady_until_the_room_changes(hass: HomeAssistant, radar,
     assert await x_at(90, "Hall", right) > 260  # nothing heard for a minute: the old spot says nothing
 
 
+async def test_a_room_without_a_proxy_can_be_worked_out(hass: HomeAssistant, radar, bermuda, home) -> None:
+    plan = _downstairs(radar, home)  # 100 pixels to a metre
+    plan["proxies"][radar.key(ATTIC)] = {"x": 500, "y": 400}
+    # A room drawn in the middle, with no proxy and no area.
+    plan["rooms"].append({"id": "r9", "name": "Box room", "area_id": None, "points": [[150, 100], [350, 100], [350, 300], [150, 300]]})
+    spots = {HALL: (0, 0), STUDY: (6, 0), DEN: (0, 5), ATTIC: (5, 4)}
+    heard = [advert(a, ((x - 2.5) ** 2 + (y - 2) ** 2) ** 0.5) for a, (x, y) in spots.items()]
+
+    async def live(adverts: list[dict]) -> dict:
+        radar.async_forget_snapshot()
+        await radar.async_save()  # forget the averages
+        bermuda.dump[PHONE] = phone(home["Hall"], adverts)
+        [person] = (await call(hass, ws.ws_live)).result["people"]
+        return person
+
+    person = await live(heard)
+    assert person["guess"] == {"area_id": None, "name": "Box room"} and person["area_id"] == home["Hall"]
+    assert person["position"]["x"] == pytest.approx(250, abs=30)
+    assert (await live(heard[:3]))["guess"] is None  # too few proxies to say
+    assert (await live([advert(HALL, 0.8), *heard[1:]]))["guess"] is None  # by a proxy: Bermuda's room stands
+
+
 async def test_old_readings_and_no_scale(hass: HomeAssistant, radar, bermuda, home) -> None:
     _downstairs(radar, home, metres_per_px=None)
     bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 1), advert(STUDY, 0.4, age=300)])

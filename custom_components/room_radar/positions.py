@@ -66,6 +66,13 @@ def _nearest_on_edge(point: Point, points: Sequence[Point]) -> Point:
     return best
 
 
+def depth_inside(point: Point, points: Sequence[Point]) -> float:
+    """How far a point is inside a room from its nearest wall. Negative if it is outside."""
+    edge = _nearest_on_edge(point, points)
+    away = ((edge[0] - point[0]) ** 2 + (edge[1] - point[1]) ** 2) ** 0.5
+    return away if in_polygon(point, points) else -away
+
+
 def keep_in_room(point: Point, points: Sequence[Point]) -> Point:
     """The point itself if it is in the room, else a point just inside the nearest wall."""
     if in_polygon(point, points):

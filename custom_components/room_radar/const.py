@@ -33,6 +33,11 @@ FLOOR_THICKNESS = 0.3
 OTHER_FLOOR_TRUST = 0.5  # a ceiling weakens the signal, so a proxy on another floor counts for less
 
 STEADY_SECONDS = 8  # how slowly a spot follows new distances, which jump about by metres from one to the next
+# A room with no proxy can only be worked out, from the spot. That takes several proxies, no proxy close by, and
+# a spot that is clearly inside: the spot is often a metre out.
+GUESS_PROXIES = 4
+GUESS_NOT_NEARER = 1.5  # metres; a reading closer than this says the phone is by that proxy
+GUESS_MARGIN = 0.3  # metres inside the walls to enter a room, and outside them before leaving it
 FRESH_SECONDS = 30  # a reading older than this says nothing about where someone is now
 OFFLINE_SECONDS = 120  # a proxy that has heard nothing at all for this long counts as offline
 WARN_AFTER_SECONDS = 300  # how long it must stay offline before a repair is raised
