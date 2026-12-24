@@ -194,7 +194,6 @@ async def ws_save_order(hass, connection, msg, radar: RoomRadar) -> None:
         vol.Required("person"): str,
         vol.Required("name"): vol.All(str, vol.Length(max=60)),
         vol.Required("hidden"): bool,
-        vol.Optional("z"): vol.All(vol.Coerce(float), vol.Range(min=0, max=3)),
     }
 )
 @websocket_api.require_admin
@@ -202,11 +201,7 @@ async def ws_save_order(hass, connection, msg, radar: RoomRadar) -> None:
 @_with_radar
 async def ws_save_person(hass, connection, msg, radar: RoomRadar) -> None:
     """Give somebody a name of their own in Room Radar, or hide them. An empty name goes back to Bermuda's."""
-    before = radar.data["people"].get(msg["person"], {})
-    person = {"name": msg["name"].strip(), "hidden": msg["hidden"]}
-    if (z := msg.get("z", before.get("z"))) is not None:
-        person["z"] = z
-    radar.data["people"][msg["person"]] = person
+    radar.data["people"][msg["person"]] = {"name": msg["name"].strip(), "hidden": msg["hidden"]}
     await radar.async_save()
 
 

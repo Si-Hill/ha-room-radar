@@ -265,7 +265,6 @@ class RoomRadar:
             "name": custom.get("name") or tracked.name,
             "bermuda_name": tracked.name,
             "hidden": bool(custom.get("hidden")),
-            "z": custom.get("z", PHONE_HEIGHT),
             "home": tracked.home,
             "area_id": tracked.area_id if tracked.home else None,
             "distance": tracked.distance if tracked.home else None,
@@ -282,7 +281,7 @@ class RoomRadar:
                 return floor
         return self.area_floor(self.data["proxies"].get(proxy, {}).get("area_id"))
 
-    def _anchors(self, floor: str, fresh: list[bermuda.Reading], height: float) -> list[tuple[str, bool, Anchor]]:
+    def _anchors(self, floor: str, fresh: list[bermuda.Reading]) -> list[tuple[str, bool, Anchor]]:
         """The proxies that say something about a spot on this floor, in metres from the corner of its picture.
 
         A proxy on another floor only counts once the two plans are lined up. Without that, nobody knows where on
@@ -290,7 +289,7 @@ class RoomRadar:
         """
         plans, align = self.data["plans"], self.data["layout"]["align"]
         elevations = self._elevations()
-        phone = elevations.get(floor, 0.0) + height
+        phone = elevations.get(floor, 0.0) + PHONE_HEIGHT
         found = []
         for reading in fresh:
             proxy = self.key(reading.proxy)
@@ -341,8 +340,7 @@ class RoomRadar:
         if floor is None or plan is None:
             return nothing
         scale = plan.get("metres_per_px")
-        height = self.data["people"].get(self.key(tracked.address), {}).get("z", PHONE_HEIGHT)
-        found = self._anchors(floor, fresh, height) if scale else []
+        found = self._anchors(floor, fresh) if scale else []
         point = None
         if found:
             x, y = locate([anchor for _, _, anchor in found])
