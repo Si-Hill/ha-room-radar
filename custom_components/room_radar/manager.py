@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from hashlib import blake2b
-from math import dist, exp
+from math import dist, exp, log10
 from pathlib import Path
 from secrets import token_hex
 import shutil
@@ -32,6 +32,10 @@ from .const import (
     DEFAULT_PROXY_HEIGHT,
     DEFAULT_ROOM_HEIGHT,
     DOMAIN,
+    FLOOR_HOLD_SECONDS,
+    FLOOR_LONGEST_SECONDS,
+    FLOOR_MARGIN,
+    FLOOR_PROXIES,
     FLOOR_THICKNESS,
     FRESH_SECONDS,
     GUESS_MARGIN,
@@ -49,7 +53,7 @@ from .const import (
     STORAGE_VERSION,
     WARN_AFTER_SECONDS,
 )
-from .pins import match
+from .pins import SILENT, match
 from .positions import Anchor, depth_inside, in_polygon, fit_error, height_above, keep_in_room, locate, polygon_centre, weighted_centre
 
 
@@ -83,6 +87,8 @@ class RoomRadar:
         self._guesses: dict[str, tuple[str, str]] = {}  # per person: the floor and room without a proxy
         self._signals: dict[str, tuple[dict[str, float], float]] = {}  # per person: averaged pattern, and when
         self._pinned: dict[str, tuple[str, str]] = {}  # per person: the floor and room their pins put them in
+        # Per person: what was last shown, when, and since when the other floor has been the choice and clearly so.
+        self._shown: dict[str, tuple[dict[str, Any], float, float | None, float | None]] = {}
         self._stop: CALLBACK_TYPE | None = None
 
     async def async_start(self) -> None:
@@ -116,6 +122,7 @@ class RoomRadar:
     async def async_save(self) -> None:
         self._guesses.clear()
         self._pinned.clear()
+        self._shown.clear()
         self._spots.clear()  # a plan may have changed, and an old spot would be somewhere else on it
         await self._store.async_save(self.data)
 
@@ -285,7 +292,7 @@ class RoomRadar:
             "readings": [
                 {"proxy": self.key(r.proxy), "distance": round(r.distance or 0, 2), "rssi": r.rssi} for r in fresh
             ],
-            **self._position(tracked, fresh),
+            **self._keep_floor(tracked, fresh, self._position(tracked, fresh)),
         }
 
     def _proxy_floor(self, proxy: str) -> str | None:
@@ -441,6 +448,51 @@ class RoomRadar:
             return None
         self._pinned[person] = found[0]
         return self.pin_room(found[1]), found[1]
+
+    def _floor_signals(self, person: str, fresh: list[bermuda.Reading], floors: tuple[str, str]) -> tuple[float, ...]:
+        """How well each of two floors' proxies hear the phone, in dB, from the best ones of each."""
+        heard: dict[str, list[float]] = {floor: [] for floor in floors}
+        for reading in fresh:
+            if (floor := self._proxy_floor(self.key(reading.proxy))) in heard:
+                heard[floor].append(-23 * log10(max(reading.distance or 0.0, 0.1)))
+        there = [sum(self._proxy_floor(p) == floor for p in self.data["proxies"]) for floor in floors]
+        count = max(1, min(FLOOR_PROXIES, *there))
+        scores = tuple(sum((sorted(heard[f], reverse=True) + [SILENT] * count)[:count]) / count for f in floors)
+        return self._steady(f"{person} floors", (",".join(floors), None), scores)
+
+    def _keep_floor(
+        self, tracked: bermuda.Tracked, fresh: list[bermuda.Reading], result: dict[str, Any]
+    ) -> dict[str, Any]:
+        """What to show: the new result, or the last one while a change of floor isn't yet believable."""
+        key, now = self.key(tracked.address), monotonic()
+        before = self._shown.pop(key, None)
+        if result["position"] is None:
+            return result
+        if before and now - before[1] < FRESH_SECONDS:
+            last, _, differs, clear = before
+            old, new = last["position"]["floor_id"], result["position"]["floor_id"]
+            if old != new:
+                was, would = self._floor_signals(key, fresh, (old, new))
+                # A pin that matches is evidence enough, but a moment of it isn't.
+                if (result["guess"] or {}).get("pin") or would - was >= FLOOR_MARGIN:
+                    clear = now if clear is None else clear
+                else:
+                    clear = None
+                differs = now if differs is None else differs
+                if not (
+                    (clear is not None and now - clear >= FLOOR_HOLD_SECONDS) or now - differs >= FLOOR_LONGEST_SECONDS
+                ):
+                    self._shown[key] = (last, now, differs, clear)
+                    return last
+        kept = result
+        if result["guess"] is None:
+            # Kept with its room's name, to show if Bermuda's room moves to another floor.
+            area = ar.async_get(self.hass).async_get_area(tracked.area_id) if tracked.area_id else None
+            if area:
+                kept = {**result, "guess": {"area_id": area.id, "name": area.name}}
+        kept = {**kept, "guess": {**kept["guess"], "held": True}} if kept["guess"] else kept
+        self._shown[key] = (kept, now, None, None)
+        return result
 
     def _position(self, tracked: bermuda.Tracked, fresh: list[bermuda.Reading]) -> dict[str, Any]:
         """A point on a plan, and the ranges it came from.

@@ -641,7 +641,7 @@ class RoomRadarPanel extends HTMLElement {
   _whoRow(p) {
     const open = this._open.has(p.id), nearest = p.readings[0];
     const sub = !p.home ? (p.age == null ? "Not seen yet" : `Last seen ${ago(p.age)}`) : nearest ? `${metres(nearest.distance)} from ${esc(this._proxyName(nearest.proxy))}` : "No recent distance";
-    const worked = !p.guess ? "" : p.guess.pin ? " · matched to a pin" : " · room worked out from distances";
+    const worked = !p.guess ? "" : p.guess.held ? " · staying on this floor for now" : p.guess.pin ? " · matched to a pin" : " · room worked out from distances";
     const far = Math.max(1, ...p.readings.map((r) => r.distance));
     return `<div class="whorow${p.home ? "" : " dim"}${this._ranging && this._rangeFor === p.id ? " ranged" : ""}">
       <button class="whobtn" data-act="unfold" data-id="${esc(p.id)}" aria-expanded="${open}"><i style="--c:${this._color(p.id)}">${esc(initials(p.name))}</i><span><b>${esc(p.name)}</b><small>${sub}${worked}</small></span></button>

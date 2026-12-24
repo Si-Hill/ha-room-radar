@@ -40,6 +40,12 @@ GUESS_NOT_NEARER = 1.5  # metres; a reading closer than this says the phone is b
 GUESS_MARGIN = 0.3  # metres inside the walls to enter a room, and outside them before leaving it
 PIN_MOVED = 0.5  # metres a proxy may move before the pins recorded with it no longer count
 MOST_PINS = 200
+# Changing floor takes more than changing room: the only way is by the stairs, and a proxy just through the ceiling can
+# be as near as one in the room.
+FLOOR_MARGIN = 3.0  # dB by which the other floor's proxies have to be hearing the phone better
+FLOOR_HOLD_SECONDS = 20  # and for this long
+FLOOR_LONGEST_SECONDS = 90  # a floor that stays the choice this long is taken, however close it is
+FLOOR_PROXIES = 2  # how many of each floor's proxies are compared
 FRESH_SECONDS = 30  # a reading older than this says nothing about where someone is now
 OFFLINE_SECONDS = 120  # a proxy that has heard nothing at all for this long counts as offline
 WARN_AFTER_SECONDS = 300  # how long it must stay offline before a repair is raised

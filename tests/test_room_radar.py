@@ -537,3 +537,45 @@ async def test_replacing_the_picture_keeps_the_plan(hass: HomeAssistant, radar, 
     assert plan["proxies"][radar.key(STUDY)] == {"x": 1200, "y": 0, "z": 1.8}
     assert plan["room_height"] == 2.7
     assert plan["rooms"][0]["points"][2] == [600, 1000]
+
+
+async def test_a_change_of_floor_has_to_last(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home)
+    _plan(radar, "up", proxies={radar.key(ATTIC): {"x": 100, "y": 100}})
+    start = monotonic()
+
+    async def seen(after: float, area: str, hall: float, attic: float) -> dict:
+        bermuda.dump[PHONE] = phone(home[area], [advert(HALL, hall), advert(ATTIC, attic)])
+        radar.async_forget_snapshot()
+        with patch("custom_components.room_radar.manager.monotonic", return_value=start + after):
+            [person] = (await call(hass, ws.ws_live)).result["people"]
+        return person
+
+    assert (await seen(0, "Hall", 1, 8))["position"]["floor_id"] == "down"
+    # A moment of the proxy upstairs being nearest doesn't move anyone.
+    held = await seen(5, "Attic", 6, 1)
+    assert held["position"]["floor_id"] == "down"
+    assert held["guess"] == {"area_id": home["Hall"], "name": "Hall", "held": True}
+    # Lasting, it does.
+    for after in (15, 24):
+        assert (await seen(after, "Attic", 6, 1))["position"]["floor_id"] == "down"
+    moved = await seen(40, "Attic", 6, 1)
+    assert moved["position"]["floor_id"] == "up" and moved["guess"] is None
+
+
+async def test_a_floor_that_stays_the_choice_is_taken_in_the_end(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home)
+    _plan(radar, "up", proxies={radar.key(ATTIC): {"x": 100, "y": 100}})
+    start = monotonic()
+
+    async def floor(after: float, area: str) -> str:
+        # Both floors hear the phone about as well as each other.
+        bermuda.dump[PHONE] = phone(home[area], [advert(HALL, 2), advert(ATTIC, 2)])
+        radar.async_forget_snapshot()
+        with patch("custom_components.room_radar.manager.monotonic", return_value=start + after):
+            [person] = (await call(hass, ws.ws_live)).result["people"]
+        return person["position"]["floor_id"]
+
+    assert await floor(0, "Hall") == "down"
+    assert [await floor(after, "Attic") for after in range(10, 100, 20)] == ["down"] * 5
+    assert await floor(110, "Attic") == "up"
