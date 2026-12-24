@@ -43,7 +43,7 @@ from .const import (
     STORAGE_VERSION,
     WARN_AFTER_SECONDS,
 )
-from .positions import Anchor, keep_in_room, locate, polygon_centre, weighted_centre
+from .positions import Anchor, height_above, keep_in_room, locate, polygon_centre, weighted_centre
 
 
 def image_dir(hass: HomeAssistant) -> Path:
@@ -72,7 +72,7 @@ class RoomRadar:
         self._snapshot_at = float("-inf")
         self._missing_since: dict[str, float] = {}
         # Per person: the room they are in, their averaged spot on that floor's picture, and when that was.
-        self._spots: dict[str, tuple[tuple[str, str | None], tuple[float, float], float]] = {}
+        self._spots: dict[str, tuple[tuple[str, str | None], tuple[float, ...], float]] = {}
         self._stop: CALLBACK_TYPE | None = None
 
     async def async_start(self) -> None:
@@ -312,16 +312,20 @@ class RoomRadar:
             found.append((proxy, other == floor, anchor))
         return found
 
-    def _steady(self, person: str, room: tuple[str, str | None], point: tuple[float, float]) -> tuple[float, float]:
+    def _height(self, person: str, floor: str, area: str | None, anchors: list[Anchor]) -> float:
+        """How high the phone seems to be above its floor, averaged. PHONE_HEIGHT when the distances don't say."""
+        ceiling = self.data["plans"][floor].get("room_height", DEFAULT_ROOM_HEIGHT)
+        up = height_above(anchors, -PHONE_HEIGHT, ceiling - PHONE_HEIGHT)
+        found = PHONE_HEIGHT + (up or 0.0)
+        return self._steady(f"{person} height", (floor, area), (found,))[0]
+
+    def _steady(self, person: str, room: tuple[str, str | None], point: tuple[float, ...]) -> tuple[float, ...]:
         """The spot averaged over the last few readings. Somebody who changes rooms is there at once."""
         now = monotonic()
         before = self._spots.get(person)
         if before and before[0] == room and now - before[2] < FRESH_SECONDS:
             share = 1 - exp(-(now - before[2]) / STEADY_SECONDS)
-            point = (
-                before[1][0] + (point[0] - before[1][0]) * share,
-                before[1][1] + (point[1] - before[1][1]) * share,
-            )
+            point = tuple(old + (new - old) * share for old, new in zip(before[1], point, strict=True))
         self._spots[person] = (room, point, now)
         return point
 
@@ -342,7 +346,11 @@ class RoomRadar:
         scale = plan.get("metres_per_px")
         found = self._anchors(floor, fresh) if scale else []
         point = None
+        height = PHONE_HEIGHT
         if found:
+            key = self.key(tracked.address)
+            height = self._height(key, floor, tracked.area_id, [anchor for _, _, anchor in found])
+            found = [(p, same, a._replace(rise=a.rise - (height - PHONE_HEIGHT))) for p, same, a in found]
             x, y = locate([anchor for _, _, anchor in found])
             point = (x / scale, y / scale)
         elif not scale:
@@ -371,6 +379,7 @@ class RoomRadar:
                 "y": round(max(0, min(plan["height"], point[1])), 1),
                 # How the point was found: from distances, or only that it is in this room or near this proxy.
                 "exact": len(found) >= 3,
+                "height": round(height, 2),  # metres above the floor
             },
             # Circles on this plan, in its pixels. The radius is along the floor, so that they meet at the phone.
             "ranges": [

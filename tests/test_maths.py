@@ -5,7 +5,7 @@ from math import dist, log10
 import pytest
 
 from custom_components.room_radar.calibration import propose, propose_phone
-from custom_components.room_radar.positions import Anchor, in_polygon, keep_in_room, locate, polygon_centre
+from custom_components.room_radar.positions import Anchor, height_above, in_polygon, keep_in_room, locate, polygon_centre
 
 SQUARE = [(0, 0), (4, 0), (4, 4), (0, 4)]
 L_SHAPE = [(0, 0), (6, 0), (6, 1), (1, 1), (1, 6), (0, 6)]
@@ -45,6 +45,17 @@ def test_locate_allows_for_height() -> None:
     x, y = locate([Anchor(1, 1, 2, 3), Anchor(1, 1, 2.5, 3), Anchor(1, 1, 1, 3)])
     assert dist((x, y), (1, 1)) < 1.5
     assert Anchor(0, 0, 5, 3).reach == 4 and Anchor(0, 0, 1, 3).reach == 0
+
+
+def test_height_is_found_from_the_distances() -> None:
+    proxies = [(0, 0, 0.3), (6, 0, 1.0), (0, 5, 3.1), (6, 5, 0.3), (3, 2, 3.1)]
+
+    def anchors(person, height: float) -> list[Anchor]:
+        return [Anchor(x, y, dist((*person, height), (x, y, z)), z - 1.0) for x, y, z in proxies]
+
+    assert height_above(anchors((2, 2), 1.6), -1, 1.5) == pytest.approx(0.6, abs=0.15)
+    assert height_above(anchors((2, 2), 4.0), -1, 1.5) is None  # above the ceiling
+    assert height_above(anchors((2, 2), 1.6)[:3], -1, 1.5) is None  # three distances fit any height
 
 
 def test_rooms() -> None:

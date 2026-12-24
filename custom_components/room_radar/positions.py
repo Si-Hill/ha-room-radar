@@ -156,3 +156,22 @@ def locate(anchors: Sequence[Anchor]) -> Point:
         max(min(xs) - margin, min(max(xs) + margin, x)),
         max(min(ys) - margin, min(max(ys) + margin, y)),
     )
+
+
+def height_above(anchors: Sequence[Anchor], lowest: float, highest: float) -> float | None:
+    """How far above the assumed height the phone fits the distances best, between lowest and highest.
+
+    None with fewer than four proxies, which fit any height, and when the best fit is at or beyond either end.
+    """
+    if len(anchors) < 4:
+        return None
+    spot = locate(anchors)
+    best_misfit, best = float("inf"), 0.0
+    # A metre past each end, so that an answer outside shows up as one and is not squeezed to the edge.
+    for step in range(round((highest - lowest + 2) * 5) + 1):
+        up = lowest - 1 + step / 5
+        moved = [a._replace(rise=a.rise - up) for a in anchors]
+        spot = _downhill(moved, *spot)
+        if (misfit := _misfit(moved, *spot)) < best_misfit:
+            best_misfit, best = misfit, up
+    return best if lowest < best < highest else None

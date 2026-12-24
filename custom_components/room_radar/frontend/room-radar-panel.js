@@ -899,7 +899,7 @@ class RoomRadarPanel extends HTMLElement {
       }
       for (const p of this._visible()) {
         if (!p.area_id || p.position?.floor_id !== f.id || !(strong || p === ranged)) continue;
-        const [x, y, up] = this._glide(st, `p${p.id}`, [f.at[0] + p.position.x * s, f.at[1] + p.position.y * s, z + PHONE_HEIGHT], share);
+        const [x, y, up] = this._glide(st, `p${p.id}`, [f.at[0] + p.position.x * s, f.at[1] + p.position.y * s, z + (p.position.height ?? PHONE_HEIGHT)], share);
         people.push({ p, x, y, up, floor: z });
       }
     }

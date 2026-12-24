@@ -168,6 +168,8 @@ async def test_spot_is_steady_until_the_room_changes(hass: HomeAssistant, radar,
         return person["position"]["x"]
 
     start = await x_at(0, "Hall", left)
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    assert person["position"]["height"] == 1.0  # three proxies say nothing about height
     assert start < 140
     assert await x_at(2, "Hall", right) < start + 60  # one odd reading hardly moves the spot
     assert await x_at(26, "Hall", right) > 240  # but it gets there
