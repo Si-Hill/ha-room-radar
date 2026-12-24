@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from hashlib import blake2b
-from math import exp
+from math import dist, exp
 from pathlib import Path
 from secrets import token_hex
 import shutil
@@ -25,7 +25,9 @@ from homeassistant.util import dt as dt_util
 
 from . import bermuda
 from .const import (
+    BERMUDA_DEFAULT_REF_POWER,
     BERMUDA_DOMAIN,
+    BERMUDA_REF_POWER,
     CHECK_INTERVAL_SECONDS,
     DEFAULT_PROXY_HEIGHT,
     DEFAULT_ROOM_HEIGHT,
@@ -40,13 +42,15 @@ from .const import (
     OFFLINE_SECONDS,
     OTHER_FLOOR_TRUST,
     PHONE_HEIGHT,
+    PIN_MOVED,
     SNAPSHOT_SECONDS,
     STEADY_SECONDS,
     STORAGE_KEY,
     STORAGE_VERSION,
     WARN_AFTER_SECONDS,
 )
-from .positions import Anchor, depth_inside, fit_error, height_above, keep_in_room, locate, polygon_centre, weighted_centre
+from .pins import match
+from .positions import Anchor, depth_inside, in_polygon, fit_error, height_above, keep_in_room, locate, polygon_centre, weighted_centre
 
 
 def image_dir(hass: HomeAssistant) -> Path:
@@ -77,6 +81,8 @@ class RoomRadar:
         # Per person: the room they are in, their averaged spot on that floor's picture, and when that was.
         self._spots: dict[str, tuple[tuple[str, str | None], tuple[float, ...], float]] = {}
         self._guesses: dict[str, tuple[str, str]] = {}  # per person: the floor and room without a proxy
+        self._signals: dict[str, tuple[dict[str, float], float]] = {}  # per person: averaged pattern, and when
+        self._pinned: dict[str, tuple[str, str]] = {}  # per person: the floor and room their pins put them in
         self._stop: CALLBACK_TYPE | None = None
 
     async def async_start(self) -> None:
@@ -91,6 +97,7 @@ class RoomRadar:
             "proxies": stored.get("proxies", {}),
             "previous_calibration": stored.get("previous_calibration"),
             "previous_ref_power": stored.get("previous_ref_power", {}),  # by phone
+            "pins": stored.get("pins", []),
         }
         if not stored:
             await self.async_save()
@@ -108,6 +115,7 @@ class RoomRadar:
 
     async def async_save(self) -> None:
         self._guesses.clear()
+        self._pinned.clear()
         self._spots.clear()  # a plan may have changed, and an old spot would be somewhere else on it
         await self._store.async_save(self.data)
 
@@ -383,6 +391,57 @@ class RoomRadar:
                 return best, room, found, spot, height
         return None
 
+    def strength(self, tracked: bermuda.Tracked) -> float:
+        """The signal this phone gives one metre from a proxy: its own, or the shared one."""
+        entry = bermuda.async_entry(self.hass)
+        shared = entry.options.get(BERMUDA_REF_POWER, BERMUDA_DEFAULT_REF_POWER) if entry else BERMUDA_DEFAULT_REF_POWER
+        return float(tracked.ref_power or shared)
+
+    def proxy_spots(self) -> dict[str, list[Any]]:
+        """Where each placed proxy is: its floor, and its place on that plan in pixels."""
+        return {
+            proxy: [floor, spot["x"], spot["y"]]
+            for floor, plan in self.data["plans"].items()
+            for proxy, spot in plan["proxies"].items()
+        }
+
+    def pin_room(self, pin: Mapping[str, Any]) -> dict[str, Any] | None:
+        plan = self.data["plans"].get(pin["floor_id"])
+        rooms = plan["rooms"] if plan else []
+        return next((r for r in rooms if in_polygon((pin["x"], pin["y"]), r["points"])), None)
+
+    def pin_stale(self, pin: Mapping[str, Any]) -> bool:
+        """Whether a proxy it was recorded with has moved since, which changes the pattern."""
+        spots = self.proxy_spots()
+        for proxy, (floor, x, y) in pin["proxies"].items():
+            now = spots.get(proxy)
+            scale = self.data["plans"].get(floor, {}).get("metres_per_px") or 0.01
+            if now is None or now[0] != floor or dist((x, y), now[1:]) * scale > PIN_MOVED:
+                return True
+        return False
+
+    def _pin(self, person: str, tracked: bermuda.Tracked, fresh: list[bermuda.Reading]) -> tuple[Any, ...] | None:
+        """The pin whose pattern this phone's matches, with its room. None leaves it to the other ways."""
+        before = self._pinned.pop(person, None)
+        if not self.data["pins"]:
+            return None
+        now, strength = monotonic(), self.strength(tracked)
+        heard = {self.key(r.proxy): r.rssi - strength for r in fresh if r.rssi is not None}
+        if last := self._signals.get(person):
+            if now - last[1] < FRESH_SECONDS:
+                share = 1 - exp(-(now - last[1]) / STEADY_SECONDS)
+                heard = {p: last[0].get(p, v) + (v - last[0].get(p, v)) * share for p, v in heard.items()}
+        self._signals[person] = (heard, now)
+        usable = [
+            ((pin["floor_id"], room["id"]), pin)
+            for pin in self.data["pins"]
+            if (room := self.pin_room(pin)) and not self.pin_stale(pin)
+        ]
+        if not (found := match(heard, usable, person, before)):
+            return None
+        self._pinned[person] = found[0]
+        return self.pin_room(found[1]), found[1]
+
     def _position(self, tracked: bermuda.Tracked, fresh: list[bermuda.Reading]) -> dict[str, Any]:
         """A point on a plan, and the ranges it came from.
 
@@ -421,6 +480,13 @@ class RoomRadar:
             floor, guess, found, point, height = guessed
             plan = self.data["plans"][floor]
             scale = plan["metres_per_px"]
+        # Somewhere the phone's pattern was recorded before beats working it out.
+        if pinned := self._pin(self.key(tracked.address), tracked, fresh):
+            guess, pin = pinned
+            floor, point = pin["floor_id"], (pin["x"], pin["y"])
+            plan = self.data["plans"][floor]
+            scale = plan.get("metres_per_px")
+            found = self._anchors(floor, fresh) if scale else []
         rooms = [r["points"] for r in plan["rooms"] if tracked.area_id and r.get("area_id") == tracked.area_id]
         if guess:
             rooms = [guess["points"]]
@@ -435,7 +501,7 @@ class RoomRadar:
             return nothing
         return {
             # Set when the room shown is Room Radar's own, and not Bermuda's.
-            "guess": {"area_id": guess.get("area_id"), "name": guess["name"]} if guess else None,
+            "guess": {"area_id": guess.get("area_id"), "name": guess["name"], **({"pin": True} if pinned else {})} if guess else None,
             "position": {
                 "floor_id": floor,
                 "x": round(max(0, min(plan["width"], point[0])), 1),

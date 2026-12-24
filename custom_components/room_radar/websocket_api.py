@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable, Coroutine
 from functools import wraps
 from math import isfinite
+from secrets import token_hex
+from time import time
 from typing import Any
 
 import voluptuous as vol
@@ -14,7 +16,7 @@ from homeassistant.core import HomeAssistant, callback
 
 from . import bermuda
 from .calibration import propose, propose_phone
-from .const import BERMUDA_ATTENUATION, BERMUDA_REF_POWER, BERMUDA_RSSI_OFFSETS, DOMAIN
+from .const import BERMUDA_ATTENUATION, BERMUDA_REF_POWER, BERMUDA_RSSI_OFFSETS, DOMAIN, MOST_PINS
 from .manager import RoomRadar, image_dir
 
 type Handler = Callable[
@@ -98,6 +100,9 @@ def async_register(hass: HomeAssistant) -> None:
         ws_phones,
         ws_propose_phone,
         ws_save_phone,
+        ws_pins,
+        ws_add_pin,
+        ws_delete_pin,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -440,3 +445,63 @@ async def ws_save_phone(hass, connection, msg, radar: RoomRadar) -> None:
     await radar.async_save()
     await bermuda.async_set_ref_power(hass, entity_id, msg["ref_power"])
     radar.async_forget_snapshot()
+
+
+@websocket_api.websocket_command({vol.Required("type"): "room_radar/pins"})
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_radar
+async def ws_pins(hass, connection, msg, radar: RoomRadar) -> dict[str, Any]:
+    """The pins, newest first."""
+    pins = []
+    for pin in reversed(radar.data["pins"]):
+        room = radar.pin_room(pin)
+        pins.append(
+            {
+                **{k: pin[k] for k in ("id", "person", "floor_id", "at")},
+                "room": room["name"] if room else None,
+                "stale": radar.pin_stale(pin),
+            }
+        )
+    return {"pins": pins}
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "room_radar/add_pin",
+        vol.Required("person"): str,
+        vol.Required("floor_id"): str,
+        vol.Required("x"): _COORD,
+        vol.Required("y"): _COORD,
+        vol.Required("signal"): vol.All({str: _RSSI}, vol.Length(min=2)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_radar
+async def ws_add_pin(hass, connection, msg, radar: RoomRadar) -> None:
+    """Remember the signal pattern a phone made at a spot."""
+    tracked = await _tracked(radar, msg["person"])
+    pin = {"floor_id": msg["floor_id"], "x": msg["x"], "y": msg["y"]}
+    if radar.pin_room(pin) is None:
+        raise vol.Invalid("Put the pin inside a room that is drawn on the plan.")
+    if len(radar.data["pins"]) >= MOST_PINS:
+        raise vol.Invalid("That is as many pins as Room Radar keeps. Delete some first.")
+    spots = radar.proxy_spots()
+    strength = radar.strength(tracked)
+    signal = {proxy: rssi - strength for proxy, rssi in msg["signal"].items() if proxy in spots}
+    if len(signal) < 2:
+        raise vol.Invalid("A pin needs at least two proxies that are placed on a plan to hear the phone.")
+    radar.data["pins"].append(
+        {**pin, "id": token_hex(8), "person": msg["person"], "at": time(), "signal": signal, "proxies": spots}
+    )
+    await radar.async_save()
+
+
+@websocket_api.websocket_command({vol.Required("type"): "room_radar/delete_pin", vol.Required("pin"): str})
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_radar
+async def ws_delete_pin(hass, connection, msg, radar: RoomRadar) -> None:
+    radar.data["pins"] = [p for p in radar.data["pins"] if p["id"] != msg["pin"]]
+    await radar.async_save()

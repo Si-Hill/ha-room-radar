@@ -217,6 +217,32 @@ async def test_a_room_without_a_proxy_under_another_floors_proxy(hass: HomeAssis
     assert person["position"]["floor_id"] == "down"
 
 
+async def test_a_pin_is_remembered_until_a_proxy_moves(hass: HomeAssistant, radar, bermuda, home) -> None:
+    plan = _downstairs(radar, home)
+    me = radar.key(PHONE)
+    heard = [advert(HALL, 2, rssi=-66), advert(STUDY, 3, rssi=-80), advert(DEN, 4, rssi=-85)]
+    bermuda.dump[PHONE] = phone(home["Hall"], heard)
+    signal = {radar.key(HALL): -66, radar.key(STUDY): -80, radar.key(DEN): -85}
+
+    async def add(x: int, y: int):
+        return await call(hass, ws.ws_add_pin, person=me, floor_id="down", x=x, y=y, signal=signal)
+
+    assert (await add(900, 900)).error  # not in a room
+    assert (await add(450, 100)).error is None
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    # Bermuda says Hall, but this is how the phone is heard at the spot pinned in the Study.
+    assert person["guess"] == {"area_id": home["Study"], "name": "Study", "pin": True}
+    assert (person["position"]["x"], person["position"]["y"]) == (450, 100)
+    [pin] = (await call(hass, ws.ws_pins)).result["pins"]
+    assert pin["room"] == "Study" and not pin["stale"]
+    plan["proxies"][radar.key(HALL)]["x"] = 200  # two metres
+    radar.async_forget_snapshot()
+    assert (await call(hass, ws.ws_pins)).result["pins"][0]["stale"]
+    assert (await call(hass, ws.ws_live)).result["people"][0]["guess"] is None
+    await call(hass, ws.ws_delete_pin, pin=pin["id"])
+    assert (await call(hass, ws.ws_pins)).result["pins"] == []
+
+
 async def test_old_readings_and_no_scale(hass: HomeAssistant, radar, bermuda, home) -> None:
     _downstairs(radar, home, metres_per_px=None)
     bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 1), advert(STUDY, 0.4, age=300)])
@@ -273,6 +299,9 @@ async def test_only_administrators_change_things(hass: HomeAssistant, radar) -> 
         (ws.ws_phones, {}),
         (ws.ws_propose_phone, {"person": "x", "one_metre": {"x": -70}}),
         (ws.ws_save_phone, {"person": "x", "ref_power": 0}),
+        (ws.ws_pins, {}),
+        (ws.ws_add_pin, {"person": "x", "floor_id": "x", "x": 0, "y": 0, "signal": {"a": -70, "b": -70}}),
+        (ws.ws_delete_pin, {"pin": "x"}),
     ):
         with pytest.raises(Unauthorized):
             await call(hass, command, admin=False, **fields)

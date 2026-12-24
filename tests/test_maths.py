@@ -5,6 +5,7 @@ from math import dist, log10
 import pytest
 
 from custom_components.room_radar.calibration import propose, propose_phone
+from custom_components.room_radar.pins import match
 from custom_components.room_radar.positions import Anchor, depth_inside, height_above, in_polygon, keep_in_room, locate, polygon_centre
 
 SQUARE = [(0, 0), (4, 0), (4, 4), (0, 4)]
@@ -134,3 +135,18 @@ def test_a_phone_like_the_rest_keeps_the_shared_value() -> None:
 def test_doubtful_phone_measurements_are_pointed_out() -> None:
     assert propose_phone({"a": -70.0, "b": -80.0}, offsets={}, ref_power=-70)[1] == ["disagree"]
     assert propose_phone({"a": -85.0}, offsets={}, ref_power=-70)[1] == ["large"]
+
+
+def test_pins_match_the_pattern_and_only_when_it_is_clear() -> None:
+    def pin(person: str, **signal: float) -> dict:
+        return {"person": person, "signal": signal, "proxies": dict.fromkeys("abc")}
+
+    pins = [("lounge", pin("me", a=-5, b=-12, c=-20)), ("dining", pin("me", a=-14, b=-4, c=-18))]
+    assert match({"a": -6, "b": -11, "c": -21}, pins, "me", None)[0] == "lounge"
+    # A weaker phone, 6 dB down everywhere, makes the same pattern.
+    assert match({"a": -20, "b": -10, "c": -24}, pins, "other", None)[0] == "dining"
+    halfway = {"a": -9.5, "b": -8, "c": -19}
+    assert match(halfway, pins, "me", None) is None
+    assert match(halfway, pins, "me", "dining")[0] == "dining"  # stays until another room is clearly better
+    assert match({"a": -30, "b": -30, "c": -2}, pins, "me", None) is None  # nowhere that has a pin
+    assert match({"a": -5}, pins, "me", None) is None  # one proxy makes no pattern

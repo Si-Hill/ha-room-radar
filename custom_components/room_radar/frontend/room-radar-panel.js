@@ -23,6 +23,7 @@ const MAX_PICTURE = 2400; // pixels; larger pictures are made smaller before upl
 const ROOM_HEIGHT = 2.5; // metres; the same defaults as in const.py
 const PROXY_HEIGHT = 1;
 const PHONE_HEIGHT = 1;
+const PIN_MS = 60000;
 const FLOOR_THICKNESS = 0.3;
 const VIEW_KEY = "room-radar-3d"; // each device remembers which view it had
 const COLORS = ["#2f7fd6", "#d9622b", "#2a9d62", "#a04fc4", "#c2366b", "#0f8f9c", "#8a6d1f", "#5a63d8"];
@@ -443,7 +444,7 @@ class RoomRadarPanel extends HTMLElement {
   _whoRow(p) {
     const open = this._open.has(p.id), nearest = p.readings[0];
     const sub = !p.home ? (p.age == null ? "Not seen yet" : `Last seen ${ago(p.age)}`) : nearest ? `${metres(nearest.distance)} from ${esc(this._proxyName(nearest.proxy))}` : "No recent distance";
-    const worked = p.guess ? " · room worked out from distances" : "";
+    const worked = !p.guess ? "" : p.guess.pin ? " · matched to a pin" : " · room worked out from distances";
     const far = Math.max(1, ...p.readings.map((r) => r.distance));
     return `<div class="whorow${p.home ? "" : " dim"}${this._ranging && this._rangeFor === p.id ? " ranged" : ""}">
       <button class="whobtn" data-act="unfold" data-id="${esc(p.id)}" aria-expanded="${open}"><i style="--c:${this._color(p.id)}">${esc(initials(p.name))}</i><span><b>${esc(p.name)}</b><small>${sub}${worked}</small></span></button>
@@ -1116,8 +1117,13 @@ class RoomRadarPanel extends HTMLElement {
         <section class="card narrow"><h2>Device Calibration</h2>
         <p>Some phones and watches send a weaker or stronger signal than others, so they seem further away or closer than they are. This measures one device and corrects its distance to every proxy.</p>
         <p class="hint">Do Proxy Calibration first. This rarely changes which room somebody is in, but it helps a phone that keeps dropping out because it seems too far away.</p>
-        <div id="phones"></div></section>`;
+        <div id="phones"></div></section>
+        <section class="card narrow"><h2>Fine Tune</h2>
+        <p>Show Room Radar where a phone really is. It remembers how the proxies hear a phone there, and puts anybody who is heard the same way in that room.</p>
+        <p class="hint">Add a pin or two in every room, and more where it gets things wrong. Where no pin fits well, it works as before. If you move a proxy, its older pins stop counting.</p>
+        <div id="pins"></div><div class="row"><button class="btn go" data-act="pnew">Add a pin</button></div></section>`;
       this._drawPhones();
+      this._drawPins();
       try {
         const now = await this._ws("calibration");
         const box = this._main.querySelector("#current");
@@ -1128,11 +1134,69 @@ class RoomRadarPanel extends HTMLElement {
       }
       return;
     }
+    if (w.pin) { this._main.innerHTML = `<section class="card narrow">${this._pinStep()}</section>`; this._loadImages(); return; }
     if (w.device) { this._main.innerHTML = `<section class="card narrow">${this._deviceStep()}</section>`; return; }
     const names = [["phone", "Phone"], ["near", "One metre"], ["far", "Further away"], ["review", "Save"], ["check", "Check"]];
     const at = names.findIndex(([id]) => id === w.step);
     this._main.innerHTML = `<section class="card narrow"><ol class="progress">${names.map(([, n], i) => `<li class="${i < at ? "done" : i === at ? "now" : ""}" ${i === at ? `aria-current="step"` : ""}>${n}</li>`).join("")}</ol>${this[`_step_${w.step}`]()}</section>`;
     if (w.step === "check") this._drawCheckNow();
+  }
+
+  async _drawPins() {
+    let html;
+    try {
+      const { pins } = await this._ws("pins");
+      const who = (id) => this._live.people.find((p) => p.id === id)?.name || "A device";
+      html = pins.length ? `<ul class="list phones">${pins.map((p) => `<li><span class="grow">${esc(p.room || "Not in a room")} <small>${esc(who(p.person))}, ${ago(Date.now() / 1000 - p.at)}${p.stale ? `. <span class="warntext">A proxy has moved since, so it no longer counts.</span>` : ""}</small></span><button class="ic" data-act="pdelete" data-id="${esc(p.id)}" aria-label="Delete the pin in ${esc(p.room || "no room")}">${icon("trash")}</button></li>`).join("")}</ul>` : `<p class="hint">No pins yet.</p>`;
+    } catch (err) { html = `<p class="warntext">${esc(err?.message || "The pins could not be read.")}</p>`; }
+    const box = this._main.querySelector("#pins");
+    if (box) box.innerHTML = html;
+  }
+
+  _pinStep() {
+    const w = this._wizard, home = this._live.people.filter((p) => p.home);
+    const floors = this._config.floors.filter((f) => this._plan(f.id)?.rooms.length);
+    if (!floors.length) return `<h2>Add a pin</h2><p>Draw your rooms under Floor plans first.</p><div class="row"><button class="btn" data-act="wquit">Back</button></div>`;
+    w.floor ||= floors[0].id;
+    const plan = this._plan(w.floor), busy = w.progress != null;
+    return `<h2>Add a pin</h2><p>Leave the phone where it is, tap that spot on the plan, then record for a minute.</p>
+      ${w.error ? `<p class="warntext">${esc(w.error)}</p>` : ""}
+      ${home.length ? `<div class="choices">${home.map((p) => `<button class="btn${w.phone === p.id ? " go" : ""}" data-act="pphone" data-id="${esc(p.id)}" aria-pressed="${w.phone === p.id}" ${busy ? "disabled" : ""}>${esc(p.name)}</button>`).join("")}</div>` : `<p class="warntext">Bermuda doesn't hear any tracked phone right now.</p>`}
+      <div class="choices">${floors.map((f) => `<button class="btn small${w.floor === f.id ? " go" : ""}" data-act="pfloor" data-id="${esc(f.id)}" ${busy ? "disabled" : ""}>${esc(f.name)}</button>`).join("")}</div>
+      <div class="map pinmap" data-floor="${esc(w.floor)}" data-act="pspot" style="aspect-ratio:${plan.width}/${plan.height}"><img alt="Floor plan: tap where the phone is" draggable="false" data-image="${esc(plan.image)}"><svg viewBox="0 0 ${plan.width} ${plan.height}" preserveAspectRatio="none">${this._roomShapes(plan)}</svg>${this._proxyMarks(plan)}${w.spot ? `<span class="pinned" style="${this._at(plan, w.spot[0], w.spot[1])}">✕</span>` : ""}</div>
+      ${busy ? `<div class="measure"><progress max="100" value="${w.progress}"></progress><p>Recording. Leave the phone where it is.</p></div>` : ""}
+      <div class="row"><button class="btn go" data-act="precord" ${w.phone && w.spot && !busy ? "" : "disabled"}>Record for one minute</button><button class="btn" data-act="wquit">Cancel</button></div>`;
+  }
+
+  async _recordPin() {
+    const w = this._wizard, seen = {}, started = Date.now();
+    let looks = 0;
+    w.error = null;
+    w.progress = 0;
+    this._renderWizard();
+    while (this._wizard === w && Date.now() - started < PIN_MS) {
+      try {
+        const person = (await this._ws("live")).people.find((p) => p.id === w.phone);
+        looks++;
+        for (const r of person?.readings || []) if (r.rssi != null) (seen[r.proxy] ||= []).push(r.rssi);
+      } catch { /* one missed look doesn't matter */ }
+      if (this._wizard !== w) return;
+      w.progress = Math.min(100, Math.round((100 * (Date.now() - started)) / PIN_MS));
+      const bar = this._main.querySelector(".measure progress");
+      if (bar) bar.value = w.progress;
+      await new Promise((r) => setTimeout(r, SAMPLE_MS));
+    }
+    if (this._wizard !== w) return;
+    // A proxy that only caught it now and then is left out.
+    const signal = Object.fromEntries(Object.entries(seen).filter(([, v]) => v.length > looks / 2).map(([p, v]) => [p, v.sort((a, b) => a - b)[v.length >> 1]]));
+    w.progress = null;
+    try {
+      if (Object.keys(signal).length < 2) throw new Error("Fewer than two proxies heard this phone, so there is no pattern to remember.");
+      await this._ws("add_pin", { person: w.phone, floor_id: w.floor, x: w.spot[0], y: w.spot[1], signal });
+      this._toast("Pin saved.");
+      this._wizard = null;
+    } catch (err) { w.error = err?.message || "That could not be saved."; }
+    if (this._tab === "calibrate") this._renderWizard();
   }
 
   async _drawPhones() {
@@ -1423,6 +1487,20 @@ class RoomRadarPanel extends HTMLElement {
         break;
       }
 
+      case "pnew": this._wizard = { pin: true }; this._renderWizard(); break;
+      case "pphone": w.phone = id; this._renderWizard(); break;
+      case "pfloor": w.floor = id; w.spot = null; this._renderWizard(); break;
+      case "pspot": {
+        if (w.progress != null) break;
+        const box = el.querySelector("img").getBoundingClientRect(), plan = this._plan(w.floor);
+        if (!box.width) break;
+        const inside = (v, most) => Math.round(Math.max(0, Math.min(most, v)));
+        w.spot = [inside(((e.clientX - box.left) / box.width) * plan.width, plan.width), inside(((e.clientY - box.top) / box.height) * plan.height, plan.height)];
+        this._renderWizard();
+        break;
+      }
+      case "precord": await this._recordPin(); break;
+      case "pdelete": el.disabled = true; try { await this._ws("delete_pin", { pin: id }); } catch (err) { this._toast(err?.message || "That didn't work.", true); } this._drawPins(); break;
       case "wstart": this._wizard = { step: "phone", near: {}, far: [], skipped: new Set(), checked: {} }; this._renderWizard(); break;
       case "wquit": case "wdone": this._stopMeasuring(); this._wizard = null; this._renderWizard(); break;
       case "wphone": w.phone = id; w.step = "near"; this._renderWizard(); break;
@@ -1654,6 +1732,7 @@ dl{margin:12px 0 0}dl div{display:flex;justify-content:space-between;gap:12px;pa
 
 .progress{display:flex;gap:6px;list-style:none;margin:0 0 20px;padding:0}.progress li{flex:1;border-top:4px solid var(--line);padding-top:6px;font-size:13px;color:var(--mut)}.progress .done{border-color:var(--ok)}.progress .now{border-color:var(--go);color:var(--fg);font-weight:500}
 .phones li{gap:8px;padding-block:6px}.phones .grow{padding:2px 0}.phones small{display:block}
+.pinmap{cursor:crosshair;margin:8px 0}.pinned{position:absolute;transform:translate(-50%,-50%);color:#d32f2f;font-size:26px;font-weight:700;pointer-events:none}
 .choices{display:flex;flex-wrap:wrap;gap:10px}.measure{margin:12px 0}progress{width:100%;height:10px;accent-color:var(--go)}.now b{font-size:18px}p.now{margin:14px 0}
 table{width:100%;border-collapse:collapse;margin:8px 0 14px}th,td{padding:7px 4px;border-bottom:1px solid var(--line);text-align:right;font-weight:400}th[scope=row]{text-align:left;color:var(--mut)}thead th{color:var(--mut);font-size:13px}td.new{font-weight:600}
 dialog{border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--fg);padding:22px;width:min(420px,calc(100vw - 32px))}dialog::backdrop{background:rgba(0,0,0,.45)}
