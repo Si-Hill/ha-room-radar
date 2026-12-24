@@ -50,3 +50,27 @@ def match[Room](
     if len(ranked) > 1 and best[ranked[1]][0] - first < CLEAR_LEAD:
         return None
     return ranked[0], best[ranked[0]][1]
+
+
+TOLD_APART = 3.0  # dB by which a pin's own room has to beat every other for full confidence
+
+
+def confidence(pin: Mapping[str, Any], room: Any, others: Sequence[tuple[Any, Mapping[str, Any]]]) -> tuple[float, bool]:
+    """How well a pin's spot is told apart from other rooms, from 0 to 1, going by all the other pins.
+
+    Also whether that could be checked. With no second pin in the room there is nothing to test it against, so
+    it never scores above a half: how unlike the other rooms it looks is all that is known.
+    """
+    own, rest = None, None
+    for where, other in others:
+        if (away := gap(pin["signal"], other, pin["person"])) is None:
+            continue
+        if where == room:
+            own = away if own is None else min(own, away)
+        else:
+            rest = away if rest is None else min(rest, away)
+    rest = CLOSE_ENOUGH if rest is None else rest
+    if own is None:
+        return 0.5 * min(1.0, rest / CLOSE_ENOUGH), False
+    score = max(0.0, min(1.0, 0.5 + (rest - own) / (2 * TOLD_APART)))
+    return (min(score, 0.5) if own > CLOSE_ENOUGH else score), True

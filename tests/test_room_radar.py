@@ -236,6 +236,7 @@ async def test_a_pin_is_remembered_until_a_proxy_moves(hass: HomeAssistant, rada
     assert (person["position"]["x"], person["position"]["y"]) == (450, 100)
     [pin] = (await call(hass, ws.ws_pins)).result["pins"]
     assert pin["room"] == "Study" and not pin["stale"]
+    assert (pin["x"], pin["y"], pin["checked"]) == (450, 100, False)
     plan["proxies"][radar.key(HALL)]["x"] = 200  # two metres
     radar.async_forget_snapshot()
     assert (await call(hass, ws.ws_pins)).result["pins"][0]["stale"]

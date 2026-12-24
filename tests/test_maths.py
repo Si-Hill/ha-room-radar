@@ -5,7 +5,7 @@ from math import dist, log10
 import pytest
 
 from custom_components.room_radar.calibration import propose, propose_phone
-from custom_components.room_radar.pins import match
+from custom_components.room_radar.pins import match, confidence
 from custom_components.room_radar.positions import Anchor, depth_inside, height_above, in_polygon, keep_in_room, locate, polygon_centre
 
 SQUARE = [(0, 0), (4, 0), (4, 4), (0, 4)]
@@ -150,3 +150,16 @@ def test_pins_match_the_pattern_and_only_when_it_is_clear() -> None:
     assert match(halfway, pins, "me", "dining")[0] == "dining"  # stays until another room is clearly better
     assert match({"a": -30, "b": -30, "c": -2}, pins, "me", None) is None  # nowhere that has a pin
     assert match({"a": -5}, pins, "me", None) is None  # one proxy makes no pattern
+
+
+def test_confidence_checks_a_pin_against_the_others() -> None:
+    def pin(person: str = "me", **signal: float) -> dict:
+        return {"person": person, "signal": signal, "proxies": {"a": 0, "b": 0, "c": 0}}
+
+    here = pin(a=0, b=-10, c=-20)
+    twin, far = pin(a=0, b=-10, c=-20), pin(a=-20, b=-10, c=0)
+    assert confidence(here, "hall", [("hall", twin), ("study", far)]) == (1.0, True)
+    assert confidence(here, "hall", [("hall", far), ("study", twin)]) == (0.0, True)
+    # Alone in its room it can't be checked, however unlike the others it is.
+    assert confidence(here, "hall", [("study", far)]) == (0.5, False)
+    assert confidence(here, "hall", [("study", twin)]) == (0.0, False)

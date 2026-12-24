@@ -226,6 +226,8 @@ function outline(mask, w, h, slack) {
 
 const WALL_M = 0.45; // gaps between rooms up to this wide are drawn as wall
 // What a room can be painted. Nothing is painted until somebody picks.
+const CONF_REACH = 2.5; // metres round a pin that it says something about
+const pinColour = (score) => (score == null ? "#8a8a8a" : `hsl(${Math.round(score * 120)},75%,42%)`); // red to green
 const ROOM_COLOURS = [["#d9534f", "Red"], ["#f0883e", "Orange"], ["#e3b92c", "Yellow"], ["#4caf6d", "Green"], ["#26a69a", "Teal"], ["#3f8fd2", "Blue"], ["#8e6bbf", "Purple"], ["#d9679d", "Pink"], ["#8d6e63", "Brown"], ["#8a949e", "Grey"]];
 const LOOKS = { picture: "Your picture", light: "Light", dark: "Dark", blueprint: "Blueprint" };
 // In 3D: the floor, the wall faces, the walls and their edges, what is behind it all, and how much of a room colour shows.
@@ -280,6 +282,9 @@ class RoomRadarPanel extends HTMLElement {
     this._showHidden = false;
     this._ranging = false; // whether distances are drawn on the plans,
     this._rangeFor = null; // and whose
+    this._rangeLines = false; // as lines to the person, not circles
+    this._rangeHere = false; // from the proxies on the person's floor only
+    this._pinList = [];
     this._aligning = null; // what the Align plans page is changing
     try { this._is3d = localStorage.getItem(VIEW_KEY) === "1"; } catch { this._is3d = false; }
     this._cam = { ...FIRST_VIEW }; // where the 3D view is seen from
@@ -461,7 +466,7 @@ class RoomRadarPanel extends HTMLElement {
     this._main.innerHTML = `
       ${todo ? `<section class="card setup"><h2>Set up your floor plans</h2><ol>${steps.map(([name, done, mode]) => `<li class="${done ? "done" : ""}">${done ? icon("check") : `<span class="dot"></span>`}<button class="link" data-act="setup" data-mode="${mode}">${name}</button></li>`).join("")}</ol></section>` : ""}
       <div class="live ${shown.length ? "" : "noplans"}">
-        <div>${shown.length ? `<div class="bar"><div class="seg" role="group" aria-label="View"><button data-act="view" data-id="plans" aria-pressed="${!this._is3d}">Plans</button><button data-act="view" data-id="3d" aria-pressed="${this._is3d}">3D</button></div>${this._admin ? `<label class="look">Look<select data-field="look">${Object.entries(LOOKS).map(([id, name]) => `<option value="${id}" ${this._look() === id ? "selected" : ""}>${name}</option>`).join("")}</select></label>` : ""}<label class="switch"><input type="checkbox" role="switch" data-field="ranging" ${this._ranging ? "checked" : ""}><i></i>Show distances</label><span class="hint" id="rangehint" role="status"></span></div>` : ""}
+        <div>${shown.length ? `<div class="bar"><div class="seg" role="group" aria-label="View"><button data-act="view" data-id="plans" aria-pressed="${!this._is3d}">Plans</button><button data-act="view" data-id="3d" aria-pressed="${this._is3d}">3D</button></div>${this._admin ? `<label class="look">Look<select data-field="look">${Object.entries(LOOKS).map(([id, name]) => `<option value="${id}" ${this._look() === id ? "selected" : ""}>${name}</option>`).join("")}</select></label>` : ""}<label class="switch"><input type="checkbox" role="switch" data-field="ranging" ${this._ranging ? "checked" : ""}><i></i>Show distances</label><span class="rangeopts" ${this._ranging ? "" : "hidden"}>${this._rangeSeg("Drawn as", "rlines", this._rangeLines, "Circles", "Lines")}${this._rangeSeg("From", "rhere", this._rangeHere, "All proxies", "Same floor")}</span><span class="hint" id="rangehint" role="status"></span></div>` : ""}
         ${this._is3d && shown.length ? this._stageHtml() : `<div class="maps">${shown.map((f) => `<section class="card" data-card="${esc(f.id)}"><div class="cardhead">${grip(f)}<h2>${esc(f.name)}</h2></div>${this._mapHtml(f.id)}</section>`).join("")}</div>`}</div>
         <section class="card who" aria-live="off"></section>
       </div>`;
@@ -530,14 +535,37 @@ class RoomRadarPanel extends HTMLElement {
   /* The one person whose distances are drawn, if they are on a plan. */
   _ranged() { return this._ranging ? this._visible().find((p) => p.id === this._rangeFor) : null; }
 
-  /* A dashed circle around each proxy, as far out as it thinks the person is. */
+  _rangeSeg(label, act, on, off, yes) {
+    return `<span class="seg" role="group" aria-label="${label}"><button data-act="${act}" data-id="" aria-pressed="${!on}">${off}</button><button data-act="${act}" data-id="1" aria-pressed="${on}">${yes}</button></span>`;
+  }
+
+  /* The distances to draw for somebody. */
+  _rangesOf(p) {
+    const all = ((p?.area_id || p?.guess) && p.position && p.ranges) || [];
+    return this._rangeHere ? all.filter((r) => r.same_floor) : all;
+  }
+
+  /* A dashed circle around each proxy, as far out as it thinks the person is, or a dashed line from it to them. */
   _drawRanges() {
-    const p = this._ranged(), ranges = ((p?.area_id || p?.guess) && p.ranges) || [];
+    const p = this._ranged(), ranges = this._rangesOf(p);
     for (const map of this._main.querySelectorAll(".map:not(.editing)")) {
       const plan = this._plan(map.dataset.floor), group = map.querySelector(".ranges"), marks = map.querySelector(".rangemarks");
       if (!plan || !group) continue;
       const here = ranges.length && p.position?.floor_id === map.dataset.floor ? ranges : [];
+      for (const el of [...group.children]) if (el.localName !== (this._rangeLines ? "line" : "circle")) el.remove();
       for (const r of here) {
+        if (this._rangeLines) {
+          let line = group.querySelector(`[data-range="${CSS_escape(r.proxy)}"]`);
+          if (!line) {
+            line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+            line.dataset.range = r.proxy;
+            group.append(line);
+          }
+          for (const [name, value] of [["x1", r.x], ["y1", r.y], ["x2", p.position.x], ["y2", p.position.y]]) line.setAttribute(name, value);
+          line.style.stroke = this._color(p.id);
+          line.classList.toggle("other", !r.same_floor);
+          continue;
+        }
         let circle = group.querySelector(`[data-range="${CSS_escape(r.proxy)}"]`);
         if (!circle) {
           circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
@@ -563,8 +591,8 @@ class RoomRadarPanel extends HTMLElement {
     const text = !this._ranging ? "" : !p ? "Click a person to see how far away each proxy thinks they are."
       : !p.home ? `${name} is away.` : !p.area_id && !p.guess ? `${name} isn't near a proxy, so there is nothing to draw.`
       : !p.position ? `There is no plan for the floor ${name} is on.` : !this._plan(p.position.floor_id)?.metres_per_px ? "Set the scale of this plan first."
-      : !ranges.length ? `No proxy on the plan hears ${name} right now.`
-      : `The ${this._is3d ? "spheres" : "circles"} should meet at or near ${name}. The wider they miss each other, the rougher the spot.${ranges.some((r) => !r.same_floor) ? " Dotted ones are from another floor." : ""}`;
+      : !ranges.length ? `No proxy ${this._rangeHere ? "on this floor" : "on the plan"} hears ${name} right now.`
+      : `${this._rangeLines ? `Each line shows how far a proxy thinks ${name} is.` : `The ${this._is3d ? "spheres" : "circles"} should meet at or near ${name}. The wider they miss each other, the rougher the spot.`}${ranges.some((r) => !r.same_floor) ? " Dotted ones are from another floor." : ""}`;
     if (hint._html !== text) { hint._html = text; hint.innerHTML = text; }
   }
 
@@ -1156,7 +1184,7 @@ class RoomRadarPanel extends HTMLElement {
     const look = LOOK_3D[this._look()];
     if (look) { ctx.fillStyle = look[3]; ctx.fillRect(0, 0, w, h); }
 
-    const ranged = this._ranged(), ranges = ((ranged?.area_id || ranged?.guess) && ranged.position && ranged.ranges) || [];
+    const ranged = this._ranged(), ranges = this._rangesOf(ranged);
     const seen = (f) => !this._only || this._only === f.id;
     const marks = [], people = [];
     for (const f of floors) {
@@ -1215,6 +1243,14 @@ class RoomRadarPanel extends HTMLElement {
     if (ranged) ctx.strokeStyle = ctx.fillStyle = this._color(ranged.id);
     for (const m of marks) {
       if (!m.range) continue;
+      if (this._rangeLines) {
+        const target = people.find((q) => q.p === ranged);
+        if (!target) continue;
+        ctx.lineWidth = 2; ctx.setLineDash(m.range.same_floor ? [7, 5] : [2, 5]);
+        ctx.beginPath(); ctx.moveTo(...to(m.x, m.y, m.z)); ctx.lineTo(...to(target.x, target.y, target.up)); ctx.stroke();
+        ctx.setLineDash([]);
+        continue;
+      }
       const [x, y] = to(m.x, m.y, m.z), [r] = this._glide(st, `r${ranged.id}${m.id}`, [m.range.distance], share);
       const shade = ctx.createRadialGradient(x - r * k * 0.35, y - r * k * 0.4, 0, x, y, r * k);
       shade.addColorStop(0, "rgba(255,255,255,.12)"); shade.addColorStop(1, this._color(ranged.id));
@@ -1407,18 +1443,22 @@ class RoomRadarPanel extends HTMLElement {
   async _renderWizard() {
     const w = this._wizard;
     if (!w) {
-      this._main.innerHTML = `<section class="card narrow"><h2>Proxy Calibration</h2>
+      this._main.innerHTML = `<div class="calgrid"><div><section class="card"><h2>Proxy Calibration</h2>
         <p>Every proxy hears a little better or worse than the next one. The wizard measures that with your phone, so that Bermuda's distances match your home.</p>
         <p class="hint">Allow about a minute for each proxy. Nothing changes in Bermuda until you save at the end, and you can go back afterwards.</p>
         <div id="current"></div><div class="row"><button class="btn go" data-act="wstart">Start</button></div></section>
-        <section class="card narrow"><h2>Device Calibration</h2>
+        <section class="card"><h2>Fine Tune</h2>
+        <p>Show Room Radar where a phone really is. It remembers how the proxies hear a phone there, and puts anybody who is heard the same way in that room.</p>
+        <p class="hint">Add a pin or two in every room, and more where it gets things wrong. Where no pin fits well, it works as before. If you move a proxy, its older pins stop counting.</p>
+        <div id="pins"></div><div class="row"><button class="btn go" data-act="pnew">Add a pin</button></div></section></div>
+        <div><section class="card"><h2>Device Calibration</h2>
         <p>Some phones and watches send a weaker or stronger signal than others, so they seem further away or closer than they are. This measures one device and corrects its distance to every proxy.</p>
         <p class="hint">Do Proxy Calibration first. This rarely changes which room somebody is in, but it helps a phone that keeps dropping out because it seems too far away.</p>
         <div id="phones"></div></section>
-        <section class="card narrow"><h2>Fine Tune</h2>
-        <p>Show Room Radar where a phone really is. It remembers how the proxies hear a phone there, and puts anybody who is heard the same way in that room.</p>
-        <p class="hint">Add a pin or two in every room, and more where it gets things wrong. Where no pin fits well, it works as before. If you move a proxy, its older pins stop counting.</p>
-        <div id="pins"></div><div class="row"><button class="btn go" data-act="pnew">Add a pin</button></div></section>`;
+        <section class="card"><h2>Confidence</h2>
+        <p>How well each pinned spot is told apart from other rooms, when it is checked against your other pins.</p>
+        <p class="legend"><span>Mixed up</span><i></i><span>Told apart</span><b></b><span>Not known yet</span></p>
+        <div id="confidence"></div></section></div></div>`;
       this._drawPhones();
       this._drawPins();
       try {
@@ -1443,11 +1483,40 @@ class RoomRadarPanel extends HTMLElement {
     let html;
     try {
       const { pins } = await this._ws("pins");
+      this._pinList = pins;
       const who = (id) => this._live.people.find((p) => p.id === id)?.name || "A device";
       html = pins.length ? `<ul class="list phones">${pins.map((p) => `<li><span class="grow">${esc(p.room || "Not in a room")} <small>${esc(who(p.person))}, ${ago(Date.now() / 1000 - p.at)}${p.stale ? `. <span class="warntext">A proxy has moved since, so it no longer counts.</span>` : ""}</small></span><button class="ic" data-act="pdelete" data-id="${esc(p.id)}" aria-label="Delete the pin in ${esc(p.room || "no room")}">${icon("trash")}</button></li>`).join("")}</ul>` : `<p class="hint">No pins yet.</p>`;
     } catch (err) { html = `<p class="warntext">${esc(err?.message || "The pins could not be read.")}</p>`; }
     const box = this._main.querySelector("#pins");
     if (box) box.innerHTML = html;
+    const map = this._main.querySelector("#confidence");
+    if (map) { map.innerHTML = this._confidenceHtml(); this._loadImages(); }
+  }
+
+  _pinDots(floor) {
+    const plan = this._plan(floor);
+    return this._pinList.filter((p) => p.floor_id === floor).map((p) => `<span class="pindot" style="${this._at(plan, p.x, p.y)};--c:${pinColour(p.score)}" title="${esc(p.room || "Not in a room")}${p.stale ? ", out of date" : p.checked === false ? ", only pin in this room" : ""}"></span>`).join("");
+  }
+
+  /* Each floor, coloured around its pins by how far they can be trusted. Colour stops at the walls, and fades out
+     where there is no pin near, because nothing is known there. */
+  _confidenceHtml() {
+    const floors = this._config.floors.filter((f) => this._plan(f.id)?.rooms.length);
+    if (!floors.length) return `<p class="hint">Draw your rooms under Floor plans first.</p>`;
+    const wanting = [];
+    const maps = floors.map((f, n) => {
+      const plan = this._plan(f.id), reach = plan.metres_per_px ? CONF_REACH / plan.metres_per_px : plan.width / 6;
+      const points = (r) => r.points.map((p) => p.join(",")).join(" ");
+      const rooms = plan.rooms.map((r, i) => {
+        const pins = this._pinList.filter((p) => p.floor_id === f.id && p.room_id === r.id && p.score != null);
+        if (pins.length < 2) wanting.push(`${this._roomName(r)} (${pins.length ? "1 pin" : "none"})`);
+        // The least trusted is drawn last, so that a good pin close by doesn't hide it.
+        const spots = [...pins].sort((a, b) => b.score - a.score).map((p, j) => `<radialGradient id="g${n}-${i}-${j}"><stop offset="0" stop-color="${pinColour(p.score)}" stop-opacity=".9"/><stop offset=".55" stop-color="${pinColour(p.score)}" stop-opacity=".65"/><stop offset="1" stop-color="${pinColour(p.score)}" stop-opacity="0"/></radialGradient><circle cx="${p.x}" cy="${p.y}" r="${reach.toFixed(0)}" fill="url(#g${n}-${i}-${j})" clip-path="url(#c${n}-${i})"/>`).join("");
+        return `<clipPath id="c${n}-${i}"><polygon points="${points(r)}"/></clipPath><polygon class="unknown" points="${points(r)}"/>${spots}<polygon class="edge" points="${points(r)}"/>`;
+      }).join("");
+      return `<h3>${esc(f.name)}</h3><div class="map conf" data-floor="${esc(f.id)}" style="aspect-ratio:${plan.width}/${plan.height}"><img alt="Floor plan coloured by confidence" draggable="false" data-image="${esc(plan.image)}"><svg viewBox="0 0 ${plan.width} ${plan.height}" preserveAspectRatio="none">${rooms}</svg><div class="over">${this._roomLabels(plan)}${this._pinDots(f.id)}</div></div>`;
+    }).join("");
+    return `${maps}${wanting.length ? `<p class="hint">Add pins to check these rooms properly: ${wanting.map(esc).join(", ")}.</p>` : ""}`;
   }
 
   _pinStep() {
@@ -1460,7 +1529,7 @@ class RoomRadarPanel extends HTMLElement {
       ${w.error ? `<p class="warntext">${esc(w.error)}</p>` : ""}
       ${home.length ? `<div class="choices">${home.map((p) => `<button class="btn${w.phone === p.id ? " go" : ""}" data-act="pphone" data-id="${esc(p.id)}" aria-pressed="${w.phone === p.id}" ${busy ? "disabled" : ""}>${esc(p.name)}</button>`).join("")}</div>` : `<p class="warntext">Bermuda doesn't hear any tracked phone right now.</p>`}
       <div class="choices">${floors.map((f) => `<button class="btn small${w.floor === f.id ? " go" : ""}" data-act="pfloor" data-id="${esc(f.id)}" ${busy ? "disabled" : ""}>${esc(f.name)}</button>`).join("")}</div>
-      <div class="map pinmap" data-floor="${esc(w.floor)}" data-act="pspot" style="aspect-ratio:${plan.width}/${plan.height}"><img alt="Floor plan: tap where the phone is" draggable="false" data-image="${esc(plan.image)}"><svg viewBox="0 0 ${plan.width} ${plan.height}" preserveAspectRatio="none">${this._roomShapes(plan)}</svg>${this._proxyMarks(plan)}${w.spot ? `<span class="pinned" style="${this._at(plan, w.spot[0], w.spot[1])}">✕</span>` : ""}</div>
+      <div class="map pinmap" data-floor="${esc(w.floor)}" data-act="pspot" style="aspect-ratio:${plan.width}/${plan.height}"><img alt="Floor plan: tap where the phone is" draggable="false" data-image="${esc(plan.image)}"><svg viewBox="0 0 ${plan.width} ${plan.height}" preserveAspectRatio="none">${this._roomShapes(plan)}</svg>${this._proxyMarks(plan)}${this._pinDots(w.floor)}${w.spot ? `<span class="pinned" style="${this._at(plan, w.spot[0], w.spot[1])}">✕</span>` : ""}</div>
       ${busy ? `<div class="measure"><progress max="100" value="${w.progress}"></progress><p>Recording. Leave the phone where it is.</p></div>` : ""}
       <div class="row"><button class="btn go" data-act="precord" ${w.phone && w.spot && !busy ? "" : "disabled"}>Record for one minute</button><button class="btn" data-act="wquit">Cancel</button></div>`;
   }
@@ -1709,6 +1778,13 @@ class RoomRadarPanel extends HTMLElement {
         break;
       }
       case "hidden": this._showHidden = !this._showHidden; this._drawWho(); break;
+      case "rlines":
+      case "rhere": {
+        if (act === "rlines") this._rangeLines = !!id; else this._rangeHere = !!id;
+        for (const b of el.parentElement.children) b.setAttribute("aria-pressed", String(b === el));
+        this._drawPeople(); this._drawStage();
+        break;
+      }
       case "unfold": if (!this._ranging) { this._open.has(id) ? this._open.delete(id) : this._open.add(id); this._drawWho(); break; } // else choose this person
       // falls through
       case "range":
@@ -1885,6 +1961,8 @@ class RoomRadarPanel extends HTMLElement {
     } else if (field === "ranging") {
       this._ranging = e.target.checked;
       this._rangeFor = null;
+      const options = this._main.querySelector(".rangeopts");
+      if (options) options.hidden = !this._ranging;
       this._open.clear();
       this._drawPeople(); this._drawStage(); this._drawWho();
     } else if (field === "roomheight" || field === "proxyheight") {
@@ -2064,12 +2142,17 @@ dl{margin:12px 0 0}dl div{display:flex;justify-content:space-between;gap:12px;pa
 
 .progress{display:flex;gap:6px;list-style:none;margin:0 0 20px;padding:0}.progress li{flex:1;border-top:4px solid var(--line);padding-top:6px;font-size:13px;color:var(--mut)}.progress .done{border-color:var(--ok)}.progress .now{border-color:var(--go);color:var(--fg);font-weight:500}
 .phones li{gap:8px;padding-block:6px}.phones .grow{padding:2px 0}.phones small{display:block}
+.calgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px;align-items:start;max-width:1300px;margin-inline:auto}
+.rangeopts{display:inline-flex;flex-wrap:wrap;gap:8px}.rangeopts[hidden]{display:none}.rangeopts button{padding:4px 12px}.ranges line{stroke-width:2;stroke-dasharray:7 5;vector-effect:non-scaling-stroke}
+.pindot{position:absolute;transform:translate(-50%,-50%);width:11px;height:11px;border-radius:50%;background:var(--c);border:2px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.45);pointer-events:auto}
+.conf .unknown{fill:rgba(128,128,128,.32)}.conf .edge{fill:none;stroke:#555;stroke-width:1;vector-effect:non-scaling-stroke}.conf{margin-bottom:12px}
+.legend{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:13px}.legend i{width:90px;height:10px;border-radius:5px;background:linear-gradient(90deg,hsl(0,75%,42%),hsl(60,75%,42%),hsl(120,75%,42%))}.legend b{width:14px;height:10px;border-radius:3px;background:rgba(128,128,128,.45);margin-left:8px}
 .pinmap{cursor:crosshair;margin:8px 0}.pinned{position:absolute;transform:translate(-50%,-50%);color:#d32f2f;font-size:26px;font-weight:700;pointer-events:none}
 .choices{display:flex;flex-wrap:wrap;gap:10px}.measure{margin:12px 0}progress{width:100%;height:10px;accent-color:var(--go)}.now b{font-size:18px}p.now{margin:14px 0}
 table{width:100%;border-collapse:collapse;margin:8px 0 14px}th,td{padding:7px 4px;border-bottom:1px solid var(--line);text-align:right;font-weight:400}th[scope=row]{text-align:left;color:var(--mut)}thead th{color:var(--mut);font-size:13px}td.new{font-weight:600}
 dialog{border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--fg);padding:22px;width:min(420px,calc(100vw - 32px))}dialog::backdrop{background:rgba(0,0,0,.45)}
 #toast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);max-width:calc(100vw - 32px);padding:11px 18px;border-radius:8px;background:#2b2f33;color:#fff;visibility:hidden;z-index:9}#toast.show{visibility:visible}#toast.bad{background:#a32626}
-@container (max-width:900px){.live,.editor{grid-template-columns:minmax(0,1fr)}}
+@container (max-width:900px){.live,.editor,.calgrid{grid-template-columns:minmax(0,1fr)}}
 @container (max-width:560px){main{padding:10px}header{padding:0 10px}h1{margin:10px 0}nav{flex-basis:100%;margin:0 -10px}nav button{flex:1;justify-content:center;padding:10px 6px 8px;font-size:13px;gap:5px}.card{padding:12px}.progress li{font-size:11px}}
 `;
 

@@ -55,7 +55,7 @@ from .const import (
     UPDATE_SECONDS,
     WARN_AFTER_SECONDS,
 )
-from .pins import SILENT, match
+from .pins import SILENT, confidence, match
 from .positions import Anchor, depth_inside, in_polygon, fit_error, height_above, keep_in_room, locate, polygon_centre, weighted_centre
 
 
@@ -480,6 +480,34 @@ class RoomRadar:
             if now is None or now[0] != floor or dist((x, y), now[1:]) * scale > PIN_MOVED:
                 return True
         return False
+
+    def pins(self) -> list[dict[str, Any]]:
+        """The pins for the panel, newest first. One with no room, or a proxy that moved, has no confidence."""
+        usable = [
+            ((pin["floor_id"], room["id"]), pin)
+            for pin in self.data["pins"]
+            if (room := self.pin_room(pin)) and not self.pin_stale(pin)
+        ]
+        where = {pin["id"]: room for room, pin in usable}
+        found = []
+        for pin in reversed(self.data["pins"]):
+            room = self.pin_room(pin)
+            score = checked = None
+            if pin["id"] in where:
+                others = [(r, other) for r, other in usable if other["id"] != pin["id"]]
+                score, checked = confidence(pin, where[pin["id"]], others)
+                score = round(score, 2)
+            found.append(
+                {
+                    **{k: pin[k] for k in ("id", "person", "floor_id", "at", "x", "y")},
+                    "room": room["name"] if room else None,
+                    "room_id": room["id"] if room else None,
+                    "stale": self.pin_stale(pin),
+                    "score": score,
+                    "checked": checked,
+                }
+            )
+        return found
 
     def _pin(self, person: str, tracked: bermuda.Tracked, fresh: list[bermuda.Reading]) -> tuple[Any, ...] | None:
         """The pin whose pattern this phone's matches, with its room. None leaves it to the other ways."""

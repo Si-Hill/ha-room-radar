@@ -469,18 +469,8 @@ async def ws_save_phone(hass, connection, msg, radar: RoomRadar) -> None:
 @websocket_api.async_response
 @_with_radar
 async def ws_pins(hass, connection, msg, radar: RoomRadar) -> dict[str, Any]:
-    """The pins, newest first."""
-    pins = []
-    for pin in reversed(radar.data["pins"]):
-        room = radar.pin_room(pin)
-        pins.append(
-            {
-                **{k: pin[k] for k in ("id", "person", "floor_id", "at")},
-                "room": room["name"] if room else None,
-                "stale": radar.pin_stale(pin),
-            }
-        )
-    return {"pins": pins}
+    """The pins, newest first, with how well each spot is told apart from other rooms."""
+    return {"pins": radar.pins()}
 
 
 @websocket_api.websocket_command(
