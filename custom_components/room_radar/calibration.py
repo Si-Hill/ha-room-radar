@@ -18,6 +18,7 @@ from typing import Any
 ATTENUATION_MIN = 1.5
 ATTENUATION_MAX = 6.0
 MIN_WALK_DISTANCE = 2.0  # metres; nearer than this says little about how the signal fades
+DISAGREE = 8  # dB between proxies, measured with the same phone at the same distance
 LARGE_OFFSET = 10  # dB; more than this is usually a bad measurement, not a deaf proxy
 
 
@@ -83,3 +84,20 @@ def propose(
             # Usually the wrong distance was typed, or the phone was behind something. Keep what there was.
             warnings.append("attenuation_unlikely")
     return Proposal(new_ref, new_attenuation, new_offsets, warnings)
+
+
+def propose_phone(
+    one_metre: Mapping[str, float], *, offsets: Mapping[str, float], ref_power: float
+) -> tuple[float, list[str]]:
+    """A phone's own ref_power, from its signal one metre from one or more calibrated proxies.
+
+    Returns 0, which is Bermuda's "same as the rest", if it is no different.
+    """
+    corrected = [rssi + offsets.get(proxy, 0) for proxy, rssi in one_metre.items()]
+    own = float(max(-127, min(-1, round(median(corrected)))))
+    warnings = []
+    if max(corrected) - min(corrected) > DISAGREE:
+        warnings.append("disagree")
+    if abs(own - ref_power) > LARGE_OFFSET:
+        warnings.append("large")
+    return (0.0 if own == ref_power else own), warnings

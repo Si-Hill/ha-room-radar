@@ -1099,10 +1099,15 @@ class RoomRadarPanel extends HTMLElement {
   async _renderWizard() {
     const w = this._wizard;
     if (!w) {
-      this._main.innerHTML = `<section class="card narrow"><h2>Calibration</h2>
+      this._main.innerHTML = `<section class="card narrow"><h2>Proxy Calibration</h2>
         <p>Every proxy hears a little better or worse than the next one. The wizard measures that with your phone, so that Bermuda's distances match your home.</p>
         <p class="hint">Allow about a minute for each proxy. Nothing changes in Bermuda until you save at the end, and you can go back afterwards.</p>
-        <div id="current"></div><div class="row"><button class="btn go" data-act="wstart">Start</button></div></section>`;
+        <div id="current"></div><div class="row"><button class="btn go" data-act="wstart">Start</button></div></section>
+        <section class="card narrow"><h2>Device Calibration</h2>
+        <p>Some phones and watches send a weaker or stronger signal than others, so they seem further away or closer than they are. This measures one device and corrects its distance to every proxy.</p>
+        <p class="hint">Do Proxy Calibration first. This rarely changes which room somebody is in, but it helps a phone that keeps dropping out because it seems too far away.</p>
+        <div id="phones"></div></section>`;
+      this._drawPhones();
       try {
         const now = await this._ws("calibration");
         const box = this._main.querySelector("#current");
@@ -1113,10 +1118,62 @@ class RoomRadarPanel extends HTMLElement {
       }
       return;
     }
+    if (w.device) { this._main.innerHTML = `<section class="card narrow">${this._deviceStep()}</section>`; return; }
     const names = [["phone", "Phone"], ["near", "One metre"], ["far", "Further away"], ["review", "Save"], ["check", "Check"]];
     const at = names.findIndex(([id]) => id === w.step);
     this._main.innerHTML = `<section class="card narrow"><ol class="progress">${names.map(([, n], i) => `<li class="${i < at ? "done" : i === at ? "now" : ""}" ${i === at ? `aria-current="step"` : ""}>${n}</li>`).join("")}</ol>${this[`_step_${w.step}`]()}</section>`;
     if (w.step === "check") this._drawCheckNow();
+  }
+
+  async _drawPhones() {
+    let html;
+    try {
+      const { shared, phones } = await this._ws("phones");
+      const known = this._live.people.filter((p) => phones[p.id]).sort((a, b) => a.name.localeCompare(b.name));
+      const value = (v) => (v ? `${v} dBm` : `${shared} dBm, like the rest`);
+      html = known.length ? `<ul class="list phones">${known.map((p) => {
+        const { ref_power: own, previous, can_change: ok } = phones[p.id];
+        return `<li><span class="grow">${esc(p.name)} <small>${value(own)}${ok ? "" : `. <span class="warntext">Its calibration setting is switched off in Bermuda: enable it on the device.</span>`}</small></span>
+          ${previous != null && previous !== own ? `<button class="btn small" data-act="dset" data-id="${esc(p.id)}" data-value="${previous}" ${ok ? "" : "disabled"} title="${value(previous)}">Undo</button>` : ""}
+          <button class="btn small" data-act="dstart" data-id="${esc(p.id)}" ${ok && p.home ? "" : "disabled"}>${p.home ? "Measure" : "Away"}</button></li>`;
+      }).join("")}</ul>` : `<p class="hint">Bermuda isn't tracking any phones yet.</p>`;
+    } catch (err) { html = `<p class="warntext">${esc(err?.message || "Bermuda's settings could not be read.")}</p>`; }
+    const box = this._main.querySelector("#phones");
+    if (box) box.innerHTML = html;
+  }
+
+  _deviceStep() {
+    const w = this._wizard, name = esc(this._live.people.find((p) => p.id === w.phone)?.name || "this device"), r = w.proposal;
+    const online = this._live.proxies.filter((p) => p.online), next = w.measuring?.proxy || online.find((p) => !w.near[p.id])?.id;
+    const done = Object.entries(w.near);
+    const change = r && Math.round(Math.abs(r.factor - 1) * 100);
+    const warn = { disagree: "The proxies don't agree about this device. Measure again, or do Proxy Calibration first.", large: "That is a large difference, which usually means a bad measurement. Check that it was one metre away with nothing in between, and measure again." };
+    return `<h2>Measure ${name}</h2><p>Put ${name} one metre from a proxy, with nothing in between and its screen on. Then press Measure and leave it there.</p>
+      ${w.error ? `<p class="warntext">${esc(w.error)}</p>` : ""}
+      ${w.measuring ? this._measureBox() : `<form data-form="device"><label>Which proxy is it next to?<select name="proxy">${online.map((p) => `<option value="${esc(p.id)}" ${p.id === next ? "selected" : ""}>${esc(p.name)}</option>`).join("")}</select></label><button class="btn${done.length ? "" : " go"}">Measure</button></form>`}
+      ${done.length ? `<ul class="list">${done.map(([id, m]) => `<li><span class="grow">${esc(this._proxyName(id))} <small>${this._result(m)}</small></span><button class="ic" data-act="ddrop" data-id="${esc(id)}" aria-label="Remove" ${w.measuring ? "disabled" : ""}>${icon("cross")}</button></li>`).join("")}</ul>${done.length < 2 ? `<p class="hint">A second proxy makes this more reliable.</p>` : ""}` : ""}
+      ${r && !w.measuring ? `${r.warnings.map((x) => `<p class="warntext">${warn[x]}</p>`).join("")}
+        <table><thead><tr><th></th><th scope="col">Now</th><th scope="col">New</th></tr></thead><tbody><tr><th scope="row">Signal at one metre</th><td>${r.current || r.shared} dBm</td><td class="${r.current === r.proposed ? "" : "new"}">${r.proposed || r.shared} dBm</td></tr></tbody></table>
+        <p>${change ? `Its distances become ${change}% ${r.factor < 1 ? "shorter" : "longer"}.` : "Its distances stay as they are."}</p>` : ""}
+      <div class="row"><button class="btn go" data-act="dsave" ${r && !w.measuring && !w.busy && r.current !== r.proposed ? "" : "disabled"}>Save to Bermuda</button><button class="btn" data-act="wquit">${r && r.current === r.proposed ? "Done" : "Cancel"}</button></div>`;
+  }
+
+  async _proposeDevice() {
+    const w = this._wizard, near = Object.entries(w.near).map(([p, m]) => [p, m.rssi]);
+    w.proposal = null;
+    if (near.length) {
+      try { w.proposal = await this._ws("propose_phone", { person: w.phone, one_metre: Object.fromEntries(near) }); }
+      catch (err) { w.error = err?.message || "Home Assistant didn't answer."; }
+    }
+    if (this._wizard === w && this._tab === "calibrate") this._renderWizard();
+  }
+
+  async _saveDevice(person, ref_power) {
+    try {
+      await this._ws("save_phone", { person, ref_power });
+      this._toast("Saved. Bermuda uses it from now on.");
+      return true;
+    } catch (err) { this._toast(`Not saved: ${err?.message || "no answer"}`, true); return false; }
   }
 
   _valuesTable(now, next) {
@@ -1395,6 +1452,19 @@ class RoomRadarPanel extends HTMLElement {
         });
         break;
       case "wcheck": this._checkRoom(id); break;
+
+      case "dstart": this._wizard = { device: true, phone: id, near: {} }; this._renderWizard(); break;
+      case "ddrop": delete w.near[id]; await this._proposeDevice(); break;
+      case "dsave": {
+        w.busy = true; this._renderWizard();
+        const saved = await this._saveDevice(w.phone, w.proposal.proposed);
+        w.busy = false;
+        if (this._wizard !== w) break;
+        if (saved) this._wizard = null;
+        if (this._tab === "calibrate") this._renderWizard();
+        break;
+      }
+      case "dset": el.disabled = true; await this._saveDevice(id, Number(el.dataset.value)); this._drawPhones(); break;
     }
   }
 
@@ -1447,6 +1517,10 @@ class RoomRadarPanel extends HTMLElement {
       const m = await this._measure(values.proxy);
       if (m) w.far.push({ ...m, proxy: values.proxy, distance: Number(values.distance) });
       if (this._wizard === w && this._tab === "calibrate") this._renderWizard();
+    } else if (form.dataset.form === "device") {
+      const m = await this._measure(values.proxy);
+      if (m) w.near[values.proxy] = m;
+      if (this._wizard === w) await this._proposeDevice();
     } else if (form.dataset.form === "person") {
       try {
         await this._ws("save_person", { person: form.dataset.id, name: values.name, hidden: !!values.hidden });
@@ -1569,6 +1643,7 @@ dl{margin:12px 0 0}dl div{display:flex;justify-content:space-between;gap:12px;pa
 .grow{flex:1;min-width:0;border:0;background:none;text-align:left;padding:8px 0}.foot{display:flex;flex-wrap:wrap;gap:8px;margin-top:20px;padding-top:14px;border-top:1px solid var(--line)}
 
 .progress{display:flex;gap:6px;list-style:none;margin:0 0 20px;padding:0}.progress li{flex:1;border-top:4px solid var(--line);padding-top:6px;font-size:13px;color:var(--mut)}.progress .done{border-color:var(--ok)}.progress .now{border-color:var(--go);color:var(--fg);font-weight:500}
+.phones li{gap:8px;padding-block:6px}.phones .grow{padding:2px 0}.phones small{display:block}
 .choices{display:flex;flex-wrap:wrap;gap:10px}.measure{margin:12px 0}progress{width:100%;height:10px;accent-color:var(--go)}.now b{font-size:18px}p.now{margin:14px 0}
 table{width:100%;border-collapse:collapse;margin:8px 0 14px}th,td{padding:7px 4px;border-bottom:1px solid var(--line);text-align:right;font-weight:400}th[scope=row]{text-align:left;color:var(--mut)}thead th{color:var(--mut);font-size:13px}td.new{font-weight:600}
 dialog{border:1px solid var(--line);border-radius:14px;background:var(--card);color:var(--fg);padding:22px;width:min(420px,calc(100vw - 32px))}dialog::backdrop{background:rgba(0,0,0,.45)}

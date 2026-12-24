@@ -4,7 +4,7 @@ from math import dist, log10
 
 import pytest
 
-from custom_components.room_radar.calibration import propose
+from custom_components.room_radar.calibration import propose, propose_phone
 from custom_components.room_radar.positions import Anchor, in_polygon, keep_in_room, locate, polygon_centre
 
 SQUARE = [(0, 0), (4, 0), (4, 4), (0, 4)]
@@ -100,3 +100,19 @@ def test_an_impossible_attenuation_is_not_used() -> None:
 def test_a_weak_proxy_is_pointed_out() -> None:
     assert "large_offset:c" in _propose({"a": -70.0, "b": -70.0, "c": -83.0}).warnings
     assert not _propose({"a": -70.0, "b": -70.0, "c": -78.0}).warnings
+
+
+def test_a_quiet_phone_reads_one_metre_afterwards() -> None:
+    offsets = {"a": 4, "b": -2}
+    own, warnings = propose_phone({"a": -80.0, "b": -74.0}, offsets=offsets, ref_power=-70)
+    assert own == -76 and not warnings
+    assert _metres(-80, 4, own, 2.8) == pytest.approx(1)
+
+
+def test_a_phone_like_the_rest_keeps_the_shared_value() -> None:
+    assert propose_phone({"a": -70.3}, offsets={}, ref_power=-70) == (0, [])
+
+
+def test_doubtful_phone_measurements_are_pointed_out() -> None:
+    assert propose_phone({"a": -70.0, "b": -80.0}, offsets={}, ref_power=-70)[1] == ["disagree"]
+    assert propose_phone({"a": -85.0}, offsets={}, ref_power=-70)[1] == ["large"]

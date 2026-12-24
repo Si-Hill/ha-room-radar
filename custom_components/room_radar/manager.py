@@ -86,6 +86,7 @@ class RoomRadar:
             "people": stored.get("people", {}),
             "proxies": stored.get("proxies", {}),
             "previous_calibration": stored.get("previous_calibration"),
+            "previous_ref_power": stored.get("previous_ref_power", {}),  # by phone
         }
         if not stored:
             await self.async_save()
@@ -122,6 +123,11 @@ class RoomRadar:
             self._snapshot_at = monotonic()
             await self._async_remember_proxies()
         return self._snapshot
+
+    @callback
+    def async_forget_snapshot(self) -> None:
+        """Read Bermuda again next time, because something in it was changed."""
+        self._snapshot_at = float("-inf")
 
     async def _async_remember_proxies(self) -> None:
         # Home Assistant drops a proxy that disconnects, and Bermuda with it. Without this list nobody would know

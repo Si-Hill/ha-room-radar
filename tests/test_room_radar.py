@@ -229,6 +229,9 @@ async def test_only_administrators_change_things(hass: HomeAssistant, radar) -> 
         (ws.ws_propose, {"person": "x", "one_metre": {}}),
         (ws.ws_save_calibration, {"ref_power": -70, "attenuation": 3, "offsets": {}}),
         (ws.ws_undo_calibration, {}),
+        (ws.ws_phones, {}),
+        (ws.ws_propose_phone, {"person": "x", "one_metre": {"x": -70}}),
+        (ws.ws_save_phone, {"person": "x", "ref_power": 0}),
     ):
         with pytest.raises(Unauthorized):
             await call(hass, command, admin=False, **fields)
@@ -371,6 +374,35 @@ async def test_save_and_undo_calibration(hass: HomeAssistant, radar, bermuda) ->
     assert dict(bermuda.entry.options) == options
     await call(hass, ws.ws_undo_calibration)
     assert bermuda.entry.options["ref_power"] == -68
+
+
+async def test_calibrating_a_phone(hass: HomeAssistant, radar, bermuda, home) -> None:
+    me = radar.key(PHONE)
+    bermuda.dump[PHONE] = phone(home["Hall"], [])
+
+    async def set_value(service_call) -> None:
+        assert service_call.data["entity_id"] == entity.entity_id
+        bermuda.dump[PHONE]["ref_power"] = service_call.data["value"]
+
+    hass.services.async_register("number", "set_value", set_value)
+    # Without Bermuda's entity there is nothing to set, and nothing to undo.
+    assert (await call(hass, ws.ws_save_phone, person=me, ref_power=-76)).error
+    assert not radar.data["previous_ref_power"]
+    entity = er.async_get(hass).async_get_or_create(
+        "number", "bermuda", f"{PHONE.upper()}_ref_power", config_entry=bermuda.entry
+    )
+    # The hall proxy has a correction of -4.
+    result = (await call(hass, ws.ws_propose_phone, person=me, one_metre={radar.key(HALL): -72})).result
+    assert (result["shared"], result["current"], result["proposed"]) == (-70, 0, -76)
+    assert result["factor"] == pytest.approx(10 ** (-6 / 33))
+    assert bermuda.dump[PHONE]["ref_power"] == 0
+    assert (await call(hass, ws.ws_save_phone, person=me, ref_power=-76)).error is None
+    phones = (await call(hass, ws.ws_phones)).result["phones"]
+    assert phones == {me: {"ref_power": -76, "previous": 0, "can_change": True}}
+    # Measuring every proxy no longer moves the shared value, which this phone was measured against.
+    everyone = {radar.key(a): -60 for a in (HALL, STUDY, DEN, ATTIC)}
+    result = (await call(hass, ws.ws_propose, person=me, one_metre=everyone)).result
+    assert result["proposed"]["ref_power"] == -70
 
 
 async def test_undo_with_nothing_saved(hass: HomeAssistant, radar) -> None:

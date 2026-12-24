@@ -13,7 +13,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
 from . import bermuda
-from .calibration import propose
+from .calibration import propose, propose_phone
 from .const import BERMUDA_ATTENUATION, BERMUDA_REF_POWER, BERMUDA_RSSI_OFFSETS, DOMAIN
 from .manager import RoomRadar, image_dir
 
@@ -95,6 +95,9 @@ def async_register(hass: HomeAssistant) -> None:
         ws_propose,
         ws_save_calibration,
         ws_undo_calibration,
+        ws_phones,
+        ws_propose_phone,
+        ws_save_phone,
     ):
         websocket_api.async_register_command(hass, command)
 
@@ -298,13 +301,16 @@ async def ws_propose(hass, connection, msg, radar: RoomRadar) -> dict[str, Any]:
     tracked = await _tracked(radar, msg["person"])
     # Every known proxy counts, an offline one too: it comes back, and would then read wrong.
     everyone = set(radar.data["proxies"])
+    snapshot = await radar.async_snapshot()
+    # The shared reference power stays put once a phone has its own, which was measured against it.
+    settled = any(t.ref_power for t in snapshot.tracked) if snapshot else False
     proposal = propose(
         msg["one_metre"],
         msg["walk"],
         ref_power=current["ref_power"],
         attenuation=current["attenuation"],
         offsets=current["offsets"],
-        all_measured=everyone <= set(msg["one_metre"]),
+        all_measured=everyone <= set(msg["one_metre"]) and not settled,
         phone_ref_power=tracked.ref_power,
     )
     return {"current": current, "proposed": proposal.as_dict(), "phone_ref_power": tracked.ref_power}
@@ -361,3 +367,76 @@ async def _async_replace(hass, radar: RoomRadar, entry, current: dict[str, Any],
     radar.data["previous_calibration"] = current
     await radar.async_save()
     bermuda.async_write_calibration(hass, entry, new)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "room_radar/phones"})
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_radar
+async def ws_phones(hass, connection, msg, radar: RoomRadar) -> dict[str, Any]:
+    """Each phone's own reference power in Bermuda. 0 means that it uses the shared one."""
+    shared = _calibration(hass, radar)[1][BERMUDA_REF_POWER]
+    snapshot = await radar.async_snapshot()
+    previous = radar.data["previous_ref_power"]
+    return {
+        "shared": shared,
+        "phones": {
+            radar.key(t.address): {
+                "ref_power": t.ref_power,
+                "previous": previous.get(radar.key(t.address)),
+                "can_change": bermuda.async_ref_power_entity(hass, t.address) is not None,
+            }
+            for t in (snapshot.tracked if snapshot else ())
+        },
+    }
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "room_radar/propose_phone",
+        vol.Required("person"): str,
+        vol.Required("one_metre"): vol.All({str: _RSSI}, vol.Length(min=1)),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_radar
+async def ws_propose_phone(hass, connection, msg, radar: RoomRadar) -> dict[str, Any]:
+    """Work out a phone's own reference power. Nothing is saved."""
+    current = _for_panel(radar, _calibration(hass, radar)[1])
+    tracked = await _tracked(radar, msg["person"])
+    shared = current["ref_power"]
+    own, warnings = propose_phone(msg["one_metre"], offsets=current["offsets"], ref_power=shared)
+    old, new = tracked.ref_power or shared, own or shared
+    return {
+        "shared": shared,
+        "current": tracked.ref_power,
+        "proposed": own,
+        # What its distances will be multiplied by.
+        "factor": 10 ** ((new - old) / (10 * current["attenuation"])),
+        "warnings": warnings,
+    }
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "room_radar/save_phone",
+        vol.Required("person"): str,
+        vol.Required("ref_power"): _between(-127, 0),
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_radar
+async def ws_save_phone(hass, connection, msg, radar: RoomRadar) -> None:
+    """Give a phone its own reference power in Bermuda, after keeping the one it had."""
+    tracked = await _tracked(radar, msg["person"])
+    entity_id = bermuda.async_ref_power_entity(hass, tracked.address)
+    if entity_id is None:
+        raise vol.Invalid("Bermuda's calibration setting for this phone is switched off. Enable it on the phone's device.")
+    if tracked.ref_power == msg["ref_power"]:
+        return
+    radar.data["previous_ref_power"][msg["person"]] = tracked.ref_power
+    await radar.async_save()
+    await bermuda.async_set_ref_power(hass, entity_id, msg["ref_power"])
+    radar.async_forget_snapshot()

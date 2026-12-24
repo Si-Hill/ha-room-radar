@@ -2,7 +2,8 @@
 
 Reading uses Bermuda's own `bermuda.dump_devices` action. Bermuda has no action for saving calibration: its options
 are the options of its config entry, which it re-reads (by reloading itself) whenever they change, so saving goes
-through Home Assistant's `async_update_entry`, keeping every option that isn't part of the calibration.
+through Home Assistant's `async_update_entry`, keeping every option that isn't part of the calibration. A phone's own
+reference power is a number entity of Bermuda's, which is set like any other.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er
 
 from .const import (
     BERMUDA_ATTENUATION,
@@ -190,3 +192,20 @@ def async_write_calibration(hass: HomeAssistant, entry: ConfigEntry, values: Map
             BERMUDA_RSSI_OFFSETS: dict(values[BERMUDA_RSSI_OFFSETS]),
         },
     )
+
+
+@callback
+def async_ref_power_entity(hass: HomeAssistant, address: str) -> str | None:
+    """The number entity with a phone's own ref_power, if it is there and switched on."""
+    entry = async_entry(hass)
+    if entry is None:
+        return None
+    for entity in er.async_entries_for_config_entry(er.async_get(hass), entry.entry_id):
+        if entity.domain == "number" and entity.unique_id.lower() == f"{address}_ref_power":
+            return None if entity.disabled_by else entity.entity_id
+    return None
+
+
+async def async_set_ref_power(hass: HomeAssistant, entity_id: str, value: float) -> None:
+    """Give a phone its own ref_power, or 0 for the shared one. Bermuda uses it at once."""
+    await hass.services.async_call("number", "set_value", {"entity_id": entity_id, "value": value}, blocking=True)
