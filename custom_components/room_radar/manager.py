@@ -92,7 +92,7 @@ class RoomRadar:
             "plans": stored.get("plans", {}),
             # stack: floors from the lowest up. align: where each picture's top left corner is in the house, in metres.
             # order: how the Live page shows the floors, which need not be how they are stacked.
-            "layout": {"stack": [], "align": {}, "order": [], **stored.get("layout", {})},
+            "layout": {"stack": [], "align": {}, "order": [], "style": "picture", **stored.get("layout", {})},
             "people": stored.get("people", {}),
             "proxies": stored.get("proxies", {}),
             "previous_calibration": stored.get("previous_calibration"),

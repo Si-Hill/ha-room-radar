@@ -90,6 +90,7 @@ def async_register(hass: HomeAssistant) -> None:
         ws_delete_plan,
         ws_save_alignment,
         ws_save_order,
+        ws_save_style,
         ws_save_person,
         ws_forget_proxy,
         ws_sample,
@@ -190,6 +191,18 @@ async def ws_save_alignment(hass, connection, msg, radar: RoomRadar) -> None:
 async def ws_save_order(hass, connection, msg, radar: RoomRadar) -> None:
     """Save the order the Live page shows the floors in."""
     radar.data["layout"]["order"] = msg["order"]
+    await radar.async_save()
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "room_radar/save_style", vol.Required("style"): vol.In(["picture", "light", "dark", "blueprint"])}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_radar
+async def ws_save_style(hass, connection, msg, radar: RoomRadar) -> None:
+    """Save how the plans look."""
+    radar.data["layout"]["style"] = msg["style"]
     await radar.async_save()
 
 

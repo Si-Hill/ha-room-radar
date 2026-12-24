@@ -47,6 +47,123 @@ const short = (name) => name.replace(/(['’]s)?\s+(phone|iphone|mobile|watch)$/
 const initials = (name) => short(name).trim().split(/\s+/).slice(0, 2).map((w) => w[0] || "").join("").toUpperCase() || "?";
 const newId = () => Math.random().toString(36).slice(2, 10);
 
+/* Traces the walls around a tapped spot in a plan picture. rgba is the picture's pixels. Returns corners in pixels,
+   or null if the spot isn't walled in. Doorways up to 2 * reach pixels wide are treated as closed. */
+function traceRoom(rgba, w, h, sx, sy, reach) {
+  const n = w * h, dark = new Uint8Array(n);
+  for (let i = 0; i < n; i++) dark[i] = rgba[i * 4 + 3] > 128 && rgba[i * 4] * 3 + rgba[i * 4 + 1] * 6 + rgba[i * 4 + 2] < 1800 ? 1 : 0;
+  // How far each pixel is from the nearest pixel that is set (chessboard distance, two sweeps).
+  const away = (set) => {
+    const d = new Uint16Array(n).fill(60000);
+    for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i++) d[i] = set[i] ? 0 : Math.min(d[i], 1 + Math.min(x ? d[i - 1] : 60000, y ? d[i - w] : 60000, x && y ? d[i - w - 1] : 60000, y && x < w - 1 ? d[i - w + 1] : 60000));
+    for (let y = h - 1, i = n - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--, i--) d[i] = Math.min(d[i], 1 + Math.min(x < w - 1 ? d[i + 1] : 60000, y < h - 1 ? d[i + w] : 60000, x < w - 1 && y < h - 1 ? d[i + w + 1] : 60000, y < h - 1 && x ? d[i + w - 1] : 60000));
+    return d;
+  };
+  // Lettering is small blobs on their own. Walls, windows and doors are all joined up and much longer.
+  const wall = Uint8Array.from(dark), done = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (!dark[i] || done[i]) continue;
+    const stack = [i], blob = [];
+    let x1 = w, x2 = 0, y1 = h, y2 = 0;
+    done[i] = 1;
+    while (stack.length) {
+      const k = stack.pop(), x = k % w, y = (k / w) | 0;
+      blob.push(k);
+      x1 = Math.min(x1, x); x2 = Math.max(x2, x); y1 = Math.min(y1, y); y2 = Math.max(y2, y);
+      for (const step of [-w - 1, -w, -w + 1, -1, 1, w - 1, w, w + 1]) {
+        const j = k + step;
+        if (j >= 0 && j < n && dark[j] && !done[j] && Math.abs((j % w) - x) < 2) { done[j] = 1; stack.push(j); }
+      }
+    }
+    if (Math.max(x2 - x1, y2 - y1) < reach) for (const k of blob) wall[k] = 0;
+  }
+  const clear = away(wall);
+  const fill = (open, from) => {
+    const seen = new Uint8Array(n), stack = [from];
+    let size = 0, edge = false;
+    seen[from] = 1;
+    while (stack.length) {
+      const i = stack.pop(), x = i % w;
+      size++;
+      if (x === 0 || x === w - 1 || i < w || i >= n - w) edge = true;
+      for (const j of [x ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w]) if (j >= 0 && j < n && !seen[j] && open[j]) { seen[j] = 1; stack.push(j); }
+    }
+    return { seen, size, edge };
+  };
+  const start = sy * w + sx, tries = [];
+  for (let step = 0; step <= 8; step++) {
+    const gap = Math.round((reach * step) / 8);
+    if (clear[start] <= gap) break;
+    const got = fill(clear.map((d) => (d > gap ? 1 : 0)), start);
+    tries.push({ ...got, gap });
+  }
+  // Closing doorways a little further suddenly loses the rest of the house: stop just after the last such drop.
+  let cutAt = 0;
+  for (let i = 1; i < tries.length; i++) if (tries[i].size < tries[i - 1].size * 0.7) cutAt = i;
+  const best = tries[cutAt] && !tries[cutAt].edge ? tries[cutAt] : null;
+  if (!best || best.size < reach * reach / 4) return null;
+  // Grow back what closing the doorways took off the edges.
+  const near = away(best.seen), mask = Uint8Array.from(near, (d, i) => (d <= best.gap && !wall[i] ? 1 : 0));
+  return outline(mask, w, h, Math.max(3, reach / 7));
+}
+
+/* The outer edge of a blob of pixels as a few corners, with nearly level and upright walls made so. */
+function outline(mask, w, h, slack) {
+  const first = mask.indexOf(1);
+  if (first < 0) return null;
+  const at = (x, y) => x >= 0 && y >= 0 && x < w && y < h && mask[y * w + x];
+  const around = [[-1, 0], [-1, -1], [0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1]];
+  const path = [];
+  let x = first % w, y = (first / w) | 0, from = 0;
+  const x0 = x, y0 = y;
+  for (let guard = 0; guard < 8 * (w + h) * 4; guard++) {
+    path.push([x, y]);
+    let k = 0;
+    for (; k < 8; k++) if (at(x + around[(from + k) % 8][0], y + around[(from + k) % 8][1])) break;
+    if (k === 8) return null;
+    const dir = (from + k) % 8;
+    x += around[dir][0]; y += around[dir][1];
+    from = (dir + 5) % 8;
+    if (x === x0 && y === y0) break;
+  }
+  const simplify = (pts) => {
+    const [a, b] = [pts[0], pts[pts.length - 1]], len = Math.hypot(b[0] - a[0], b[1] - a[1]) || 1;
+    let most = 0, where = 0;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const d = Math.abs((b[0] - a[0]) * (a[1] - pts[i][1]) - (a[0] - pts[i][0]) * (b[1] - a[1])) / len;
+      if (d > most) { most = d; where = i; }
+    }
+    return most > slack ? [...simplify(pts.slice(0, where + 1)).slice(0, -1), ...simplify(pts.slice(where))] : [a, b];
+  };
+  let far = 0;
+  path.forEach((p, i) => { if (Math.hypot(p[0] - x0, p[1] - y0) > Math.hypot(path[far][0] - x0, path[far][1] - y0)) far = i; });
+  let pts = [...simplify(path.slice(0, far + 1)).slice(0, -1), ...simplify([...path.slice(far), path[0]]).slice(0, -1)];
+  // Short stubs are where a wall meets a corner; drop the corner that changes the shape least.
+  for (;;) {
+    let drop = -1, least = slack * slack * 2;
+    for (let i = 0; i < pts.length && pts.length > 4; i++) {
+      const a = pts[(i + pts.length - 1) % pts.length], b = pts[i], c = pts[(i + 1) % pts.length];
+      const area = Math.abs((b[0] - a[0]) * (c[1] - a[1]) - (c[0] - a[0]) * (b[1] - a[1])) / 2;
+      if (area < least) { least = area; drop = i; }
+    }
+    if (drop < 0) break;
+    pts.splice(drop, 1);
+  }
+  for (let i = 0; i < pts.length; i++) {
+    const a = pts[i], b = pts[(i + 1) % pts.length];
+    for (const axis of [0, 1]) if (Math.abs(a[axis] - b[axis]) < Math.abs(a[1 - axis] - b[1 - axis]) * 0.15) a[axis] = b[axis] = Math.round((a[axis] + b[axis]) / 2);
+  }
+  return pts.length >= 3 && pts.length <= 40 ? pts : null;
+}
+
+const LOOKS = { picture: "Your picture", light: "Light", dark: "Dark", blueprint: "Blueprint" };
+// In 3D: the floor, the wall faces, the wall edges and what is behind it all.
+const LOOK_3D = {
+  light: ["rgba(255,255,255,.85)", "rgba(40,40,40,.08)", "rgba(30,30,30,.75)", "#eef2f6"],
+  dark: ["rgba(46,52,61,.85)", "rgba(200,214,230,.07)", "rgba(190,204,220,.6)", "#111418"],
+  blueprint: ["rgba(28,82,148,.85)", "rgba(255,255,255,.07)", "rgba(214,232,255,.75)", "#0e2f57"],
+};
+
 /* Icons drawn for Room Radar: 24 by 24, lines only. */
 const ICONS = {
   menu: "M4 7h16M4 12h16M4 17h16",
@@ -86,6 +203,8 @@ class RoomRadarPanel extends HTMLElement {
     this._floor = null; // the floor in the editor
     this._mode = "scale";
     this._draft = null; // what is being drawn
+    this._tracing = false; // tapping the plan traces the walls round that spot
+    this._corner = null; // the corner of the chosen room that was tapped
     this._wizard = null;
     this._showHidden = false;
     this._ranging = false; // whether distances are drawn on the plans,
@@ -271,7 +390,7 @@ class RoomRadarPanel extends HTMLElement {
     this._main.innerHTML = `
       ${todo ? `<section class="card setup"><h2>Set up your floor plans</h2><ol>${steps.map(([name, done, mode]) => `<li class="${done ? "done" : ""}">${done ? icon("check") : `<span class="dot"></span>`}<button class="link" data-act="setup" data-mode="${mode}">${name}</button></li>`).join("")}</ol></section>` : ""}
       <div class="live ${shown.length ? "" : "noplans"}">
-        <div>${shown.length ? `<div class="bar"><div class="seg" role="group" aria-label="View"><button data-act="view" data-id="plans" aria-pressed="${!this._is3d}">Plans</button><button data-act="view" data-id="3d" aria-pressed="${this._is3d}">3D</button></div><label class="switch"><input type="checkbox" role="switch" data-field="ranging" ${this._ranging ? "checked" : ""}><i></i>Show distances</label><span class="hint" id="rangehint" role="status"></span></div>` : ""}
+        <div>${shown.length ? `<div class="bar"><div class="seg" role="group" aria-label="View"><button data-act="view" data-id="plans" aria-pressed="${!this._is3d}">Plans</button><button data-act="view" data-id="3d" aria-pressed="${this._is3d}">3D</button></div>${this._admin ? `<label class="look">Look<select data-field="look">${Object.entries(LOOKS).map(([id, name]) => `<option value="${id}" ${this._look() === id ? "selected" : ""}>${name}</option>`).join("")}</select></label>` : ""}<label class="switch"><input type="checkbox" role="switch" data-field="ranging" ${this._ranging ? "checked" : ""}><i></i>Show distances</label><span class="hint" id="rangehint" role="status"></span></div>` : ""}
         ${this._is3d && shown.length ? this._stageHtml() : `<div class="maps">${shown.map((f) => `<section class="card" data-card="${esc(f.id)}"><div class="cardhead">${grip(f)}<h2>${esc(f.name)}</h2></div>${this._mapHtml(f.id)}</section>`).join("")}</div>`}</div>
         <section class="card who" aria-live="off"></section>
       </div>`;
@@ -283,12 +402,14 @@ class RoomRadarPanel extends HTMLElement {
 
   _mapHtml(floor, editing = false) {
     const plan = this._plan(floor);
-    return `<div class="map${editing ? " editing" : ""}" data-floor="${esc(floor)}" style="aspect-ratio:${plan.width}/${plan.height}">
-      <img alt="Floor plan" draggable="false" data-image="${esc(plan.image)}">
+    const look = editing ? "picture" : this._look();
+    return `<div class="map${editing ? " editing" : ""} look-${look}" data-floor="${esc(floor)}" style="aspect-ratio:${plan.width}/${plan.height}">
+      ${look === "picture" ? `<img alt="Floor plan" draggable="false" data-image="${esc(plan.image)}">` : ""}
       <svg viewBox="0 0 ${plan.width} ${plan.height}" preserveAspectRatio="none">${editing ? "" : `${this._roomShapes(plan)}<g class="ranges"></g>`}</svg>
       <div class="over">${editing ? "" : this._roomLabels(plan) + this._proxyMarks(plan)}</div><div class="rangemarks"></div><div class="people"></div></div>`;
   }
 
+  _look() { const look = this._config.layout.style; return look in LOOK_3D ? look : "picture"; }
   _roomName(room) { return (room.area_id && this._area(room.area_id)?.name) || room.name || "Room"; }
   _roomShapes(plan, selected) {
     return plan.rooms.map((r) => `<polygon class="room${r.id === selected ? " sel" : ""}" data-room="${esc(r.id)}" points="${r.points.map((p) => p.join(",")).join(" ")}"/>`).join("");
@@ -518,7 +639,15 @@ class RoomRadarPanel extends HTMLElement {
       over += points.map((p, i) => `<span class="handle draftpt${i === 0 && points.length > 2 ? " close" : ""}" style="${this._at(plan, ...p)}"></span>`).join("");
     }
     const room = this._mode === "rooms" && !d && plan.rooms.find((r) => r.id === this._selected);
-    if (room) over += room.points.map((p, i) => `<span class="handle drag" data-corner="${i}" style="${this._at(plan, ...p)}"></span>`).join("");
+    if (room) {
+      // Halfway along each wall that is long enough, a smaller handle to pull a new corner out of.
+      const least = (44 * plan.width) / (map.clientWidth || plan.width);
+      over += room.points.map((p, i) => {
+        const q = room.points[(i + 1) % room.points.length];
+        return Math.hypot(q[0] - p[0], q[1] - p[1]) < least ? "" : `<span class="handle mid" data-mid="${i}" style="${this._at(plan, (p[0] + q[0]) / 2, (p[1] + q[1]) / 2)}"></span>`;
+      }).join("");
+      over += room.points.map((p, i) => `<span class="handle drag${i === this._corner ? " picked" : ""}" data-corner="${i}" style="${this._at(plan, ...p)}"></span>`).join("");
+    }
     map.querySelector("svg").innerHTML = shapes;
     map.querySelector(".over").innerHTML = over;
     this._main.querySelector(".help").textContent = this._help(plan);
@@ -531,6 +660,8 @@ class RoomRadarPanel extends HTMLElement {
       if (n === 2) return "Type how long that is in real life.";
       return plan.metres_per_px ? "Tap two points that you know the distance between to set the scale again." : "Tap the two ends of something you know the length of, such as a wall. Longer is more accurate.";
     }
+    if (this._mode === "rooms" && !n && this._selected) return "Drag a corner to move it, or drag a small dot on a wall to add one. Tap a corner to remove it.";
+    if (this._mode === "rooms" && !n && this._tracing) return "Tap a clear part of a room, away from its name.";
     if (this._mode === "rooms") return n ? (n > 2 ? "Tap the first corner again to finish." : "Tap the next corner.") : "Drag across a room to draw a rectangle, or tap each corner of an odd-shaped one. Tap a room to change it.";
     return this._placing ? `Tap where ${this._proxyName(this._placing)} is.` : "Choose a proxy from the list, then tap where it is. Drag one to move it.";
   }
@@ -554,6 +685,8 @@ class RoomRadarPanel extends HTMLElement {
       html = `<h2>Rooms</h2>
         ${naming ? `<form data-form="room"><label>Which room is this?<select name="area"><option value="">Not a Home Assistant area</option>${options(naming.area_id)}</select></label>
           <label class="own" ${naming.area_id ? "hidden" : ""}>Name<input name="name" maxlength="100" value="${esc(naming.area_id ? "" : naming.name)}"></label><button class="btn go">Save</button></form>` : ""}
+        ${naming ? "" : `<button class="btn${this._tracing ? " go" : ""}" data-act="trace" aria-pressed="${this._tracing}">${this._tracing ? "Tracing: tap a room" : "Trace rooms from the picture"}</button><p class="hint">Tracing follows the dark walls round the spot you tap. Drag the corners afterwards to tidy it.</p>`}
+        ${this._corner != null && plan.rooms.find((r) => r.id === this._selected)?.points.length > 3 ? `<div class="row"><button class="btn" data-act="delcorner">${icon("trash")}Remove the chosen corner</button></div>` : ""}
         ${this._draft?.points?.length ? `<div class="row">${this._draft.points.length > 2 ? `<button class="btn go" data-act="finish">Finish the room</button>` : ""}<button class="btn" data-act="cancel">Cancel</button></div>` : ""}
         ${plan.rooms.length ? `<ul class="list">${plan.rooms.map((r) => `<li class="${r.id === this._selected ? "sel" : ""}"><button class="grow" data-act="room" data-id="${esc(r.id)}">${esc(this._roomName(r))}${r.area_id ? "" : ` <small>not an area</small>`}</button><button class="ic" data-act="nameroom" data-id="${esc(r.id)}" aria-label="Rename ${esc(this._roomName(r))}">${icon("edit")}</button><button class="ic" data-act="delroom" data-id="${esc(r.id)}" aria-label="Delete ${esc(this._roomName(r))}">${icon("trash")}</button></li>`).join("")}</ul>
           ${naming ? "" : `<button class="btn go" data-act="mode" data-id="proxies">Next: proxies</button>`}` : naming ? "" : `<p class="hint">No rooms yet.</p>`}`;
@@ -599,6 +732,7 @@ class RoomRadarPanel extends HTMLElement {
     const proxy = e.target.closest("[data-proxy]"), corner = e.target.closest("[data-corner]");
     this._drag = { x: e.clientX, y: e.clientY, from: this._point(e, this._mode === "rooms"), moved: false,
       proxy: this._mode === "proxies" ? proxy?.dataset.proxy : null, corner: corner ? Number(corner.dataset.corner) : null,
+      mid: e.target.closest("[data-mid]") ? Number(e.target.closest("[data-mid]").dataset.mid) : null,
       room: e.target.closest("[data-room]")?.dataset.room };
     this._main.querySelector(".map.editing").setPointerCapture(e.pointerId);
   }
@@ -609,6 +743,13 @@ class RoomRadarPanel extends HTMLElement {
     if (!g.moved && Math.hypot(e.clientX - g.x, e.clientY - g.y) < 6) return;
     g.moved = true;
     const plan = this._plan(this._floor);
+    if (g.mid != null) { // the first movement makes the corner, which is then dragged like any other
+      const points = plan.rooms.find((r) => r.id === this._selected).points;
+      if (points.length >= 100) return;
+      points.splice(g.mid + 1, 0, g.from);
+      g.corner = this._corner = g.mid + 1;
+      g.mid = null;
+    }
     if (g.proxy) { const [x, y] = this._point(e); Object.assign(plan.proxies[g.proxy], { x, y }); }
     else if (g.corner != null) plan.rooms.find((r) => r.id === this._selected).points[g.corner] = this._point(e, true);
     else if (this._mode === "rooms" && !this._draft?.points?.length) this._draft = { rect: [g.from, this._point(e, true)] };
@@ -619,7 +760,8 @@ class RoomRadarPanel extends HTMLElement {
     const g = this._drag;
     if (!g) return;
     const plan = this._plan(this._floor);
-    if (g.moved && (g.proxy || g.corner != null)) { this._drag = null; this._savePlan(); return; }
+    if (g.moved && (g.proxy || g.corner != null)) { this._drag = null; this._savePlan(); this._drawEditor(); this._drawSide(); return; }
+    if (g.corner != null || g.mid != null) { this._drag = null; this._corner = g.corner; this._drawEditor(); this._drawSide(); return; }
     const at = this._point(e, this._mode === "rooms");
     this._drag = null;
     if (this._mode === "scale") {
@@ -639,13 +781,38 @@ class RoomRadarPanel extends HTMLElement {
       const box = this._main.querySelector(".map.editing").clientWidth, least = (12 * plan.width) / box;
       if (Math.abs(x1 - x2) < least || Math.abs(y1 - y2) < least) { this._drawEditor(); return; } // a slip, not a room
       this._addRoom([[x1, y1], [x2, y1], [x2, y2], [x1, y2]]);
+    } else if (!g.moved && this._tracing) {
+      this._trace(at);
     } else if (!g.moved) {
+      this._corner = null;
       const points = this._draft?.points || [];
       if (!points.length && g.room) { this._selected = this._selected === g.room ? null : g.room; this._draft = null; }
       else if (points.length > 2 && this._near(points[0], e)) { this._addRoom(points); return; }
       else { this._selected = null; this._draft = { points: [...points, at] }; }
       this._drawEditor(); this._drawSide();
     }
+  }
+
+  async _trace([x, y]) {
+    const plan = this._plan(this._floor), floor = this._floor;
+    try {
+      this._images[plan.image] ||= this._fetchImage(floor);
+      const img = new Image();
+      img.src = await this._images[plan.image];
+      await img.decode();
+      const canvas = document.createElement("canvas");
+      canvas.width = plan.width;
+      canvas.height = plan.height;
+      const ctx = canvas.getContext("2d", { willReadFrequently: true });
+      ctx.drawImage(img, 0, 0, plan.width, plan.height);
+      // Doorways up to about 1.2 m are closed. Without a scale, guess from the size of the picture.
+      const reach = Math.round(plan.metres_per_px ? 0.6 / plan.metres_per_px : Math.max(plan.width, plan.height) / 25);
+      const points = traceRoom(ctx.getImageData(0, 0, plan.width, plan.height).data, plan.width, plan.height, Math.round(x), Math.round(y), reach);
+      if (this._floor !== floor || this._mode !== "rooms") return;
+      if (!points) { this._toast("No walls were found all round that spot. Tap another part of the room, or draw it by hand.", true); return; }
+      this._addRoom(points);
+      this._drawEditor(); this._drawSide();
+    } catch { this._toast("The picture could not be read.", true); }
   }
 
   _near([x, y], e) {
@@ -867,6 +1034,8 @@ class RoomRadarPanel extends HTMLElement {
     };
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
+    const look = LOOK_3D[this._look()];
+    if (look) { ctx.fillStyle = look[3]; ctx.fillRect(0, 0, w, h); }
 
     const ranged = this._ranged(), ranges = ((ranged?.area_id || ranged?.guess) && ranged.position && ranged.ranges) || [];
     const seen = (f) => !this._only || this._only === f.id;
@@ -877,10 +1046,11 @@ class RoomRadarPanel extends HTMLElement {
       for (const room of plan.rooms) {
         const ground = room.points.map((p) => spot(...p));
         path(ground);
+        if (look) { ctx.fillStyle = look[0]; ctx.fill(); continue; }
         ctx.fillStyle = "rgba(255,255,255,.55)"; ctx.fill();
         ctx.fillStyle = "rgba(47,127,214,.13)"; ctx.fill();
       }
-      const ink = this._ink[plan.image];
+      const ink = !look && this._ink[plan.image];
       if (ink && strong) {
         const [ox, oy] = spot(0, 0), mx = (s * k * plan.width) / ink.width, my = (s * k * plan.height) / ink.height;
         ctx.setTransform(cos * mx * dpr, sin * lie * mx * dpr, -sin * my * dpr, cos * lie * my * dpr, ox * dpr, oy * dpr);
@@ -893,8 +1063,8 @@ class RoomRadarPanel extends HTMLElement {
         pts.forEach((p, i) => {
           const q = pts[(i + 1) % pts.length];
           path([spot(...p), spot(...q), spot(...q, f.height), spot(...p, f.height)]);
-          ctx.fillStyle = "rgba(47,127,214,.06)"; ctx.fill();
-          ctx.strokeStyle = "rgba(47,95,150,.4)"; ctx.stroke();
+          ctx.fillStyle = look ? look[1] : "rgba(47,127,214,.06)"; ctx.fill();
+          ctx.strokeStyle = look ? look[2] : "rgba(47,95,150,.4)"; ctx.stroke();
         });
       }
       if (strong && (this._only || floors.length === 1)) {
@@ -1398,7 +1568,7 @@ class RoomRadarPanel extends HTMLElement {
     const el = e.target.closest?.("[data-act]");
     if (!el || el.disabled) return;
     const { act, id } = el.dataset, plan = this._config?.plans[this._floor], w = this._wizard;
-    const go = (tab) => { this._aligning = null; this._tab = tab; this._draft = null; this._selected = null; this._placing = null; this._render(); };
+    const go = (tab) => { this._aligning = null; this._tab = tab; this._draft = null; this._selected = null; this._placing = null; this._corner = null; this._tracing = false; this._render(); };
     switch (act) {
       case "menu": this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true })); break;
       case "retry": this._loadConfig(); break;
@@ -1447,11 +1617,20 @@ class RoomRadarPanel extends HTMLElement {
       case "person": this._personDialog(id); break;
       case "close": this._dialog.close(); break;
 
-      case "floor": this._floor = id; this._mode = "scale"; this._draft = null; this._selected = null; this._placing = null; this._render(); break;
-      case "mode": this._mode = id; this._draft = null; this._selected = null; this._placing = null; this._renderEditor(); break;
+      case "floor": this._floor = id; this._corner = null; this._tracing = false; this._mode = "scale"; this._draft = null; this._selected = null; this._placing = null; this._render(); break;
+      case "mode": this._mode = id; this._corner = null; this._tracing = false; this._draft = null; this._selected = null; this._placing = null; this._renderEditor(); break;
       case "cancel": this._draft = null; this._drawEditor(); this._drawSide(); break;
       case "finish": this._addRoom(this._draft.points); break;
-      case "room": this._selected = this._selected === id ? null : id; this._draft = null; this._drawEditor(); this._drawSide(); break;
+      case "trace": this._tracing = !this._tracing; this._draft = null; this._selected = null; this._corner = null; this._drawEditor(); this._drawSide(); break;
+      case "delcorner": {
+        const points = plan.rooms.find((r) => r.id === this._selected)?.points;
+        if (!points || points.length <= 3 || this._corner == null) break;
+        points.splice(this._corner, 1);
+        this._corner = null;
+        this._savePlan(); this._drawEditor(); this._drawSide();
+        break;
+      }
+      case "room": this._selected = this._selected === id ? null : id; this._draft = null; this._corner = null; this._drawEditor(); this._drawSide(); break;
       case "nameroom": this._draft = { naming: id }; this._selected = null; this._drawEditor(); this._drawSide(); break;
       case "delroom": plan.rooms = plan.rooms.filter((r) => r.id !== id); this._selected = null; this._draft = null; this._savePlan(); break;
       case "pick": this._placing = this._placing === id ? null : id; this._drawEditor(); this._drawSide(); break;
@@ -1564,7 +1743,16 @@ class RoomRadarPanel extends HTMLElement {
 
   _change(e) {
     const { field, id } = e.target.dataset || {};
-    if (field === "ranging") {
+    if (field === "look") {
+      const before = this._config.layout.style;
+      this._config.layout.style = e.target.value;
+      this._render();
+      this._ws("save_style", { style: e.target.value }).catch((err) => {
+        this._config.layout.style = before;
+        this._toast(`The look could not be saved: ${err?.message || "no answer"}`, true);
+        this._render();
+      });
+    } else if (field === "ranging") {
       this._ranging = e.target.checked;
       this._rangeFor = null;
       this._open.clear();
@@ -1712,6 +1900,13 @@ label:focus-within:has(input[type=file]){outline:2px solid var(--go);outline-off
 .cardhead{display:flex;align-items:center;gap:4px;margin-bottom:10px}.cardhead h2{margin:0}.grip{cursor:grab;touch-action:none;margin-left:-8px}.moving{outline:2px solid var(--go);opacity:.8}.moving .grip{cursor:grabbing}
 .align{margin-left:auto}.gap{margin-top:18px}.num{width:68px;padding:5px 6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);text-align:right}
 .stackmap{position:relative;width:100%;background:#fff;border-radius:8px;overflow:hidden;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}.stackmap:active{cursor:grabbing}
+.handle.mid{width:9px;height:9px;opacity:.75;cursor:copy}.handle.picked{background:#d32f2f;border-color:#fff}
+.look{display:inline-flex;align-items:center;gap:8px;margin:0}.look select{width:auto}
+.map.look-light{background:#fff}.map.look-dark{background:#111418}.map.look-blueprint{background:#0e2f57}
+.map.look-light .room{fill:#f6f4ef;fill-opacity:1;stroke:#222;stroke-opacity:1;stroke-width:4;stroke-linejoin:round}
+.map.look-dark .room{fill:#2e343d;fill-opacity:1;stroke:#aab8c8;stroke-opacity:1;stroke-width:4;stroke-linejoin:round}
+.map.look-blueprint .room{fill:#1c5294;fill-opacity:1;stroke:#d6e8ff;stroke-opacity:1;stroke-width:3;stroke-linejoin:round}
+.map.look-dark .rlabel,.map.look-blueprint .rlabel{color:#eef3f8;background:rgba(0,0,0,.35)}
 .layer.map{position:absolute;border-radius:0;pointer-events:none}.layer.upper{opacity:var(--see);mix-blend-mode:multiply;background:none}.layer.upper .room{fill:#d9622b;stroke:#d9622b;stroke-opacity:1;fill-opacity:.12}label input[type=range]{padding:0;border:0;accent-color:var(--go)}
 
 .roomrow{padding:8px 0;border-top:1px solid var(--line)}.whorow{display:flex;flex-wrap:wrap;align-items:center}.whorow.dim i{filter:grayscale(1);opacity:.6}

@@ -299,6 +299,7 @@ async def test_only_administrators_change_things(hass: HomeAssistant, radar) -> 
         (ws.ws_phones, {}),
         (ws.ws_propose_phone, {"person": "x", "one_metre": {"x": -70}}),
         (ws.ws_save_phone, {"person": "x", "ref_power": 0}),
+        (ws.ws_save_style, {"style": "dark"}),
         (ws.ws_pins, {}),
         (ws.ws_add_pin, {"person": "x", "floor_id": "x", "x": 0, "y": 0, "signal": {"a": -70, "b": -70}}),
         (ws.ws_delete_pin, {"pin": "x"}),
@@ -341,7 +342,7 @@ async def test_floor_order_and_alignment_are_kept(hass: HomeAssistant, radar, ho
     assert await hass.config_entries.async_reload(hass.config_entries.async_entries(DOMAIN)[0].entry_id)
     config = (await call(hass, ws.ws_config)).result
     assert [f["name"] for f in config["floors"]] == ["Up", "Down"]
-    assert config["layout"] == {"stack": ["up", "down"], "align": {"up": [0, 0]}, "order": ["down", "up"]}
+    assert config["layout"] == {"stack": ["up", "down"], "align": {"up": [0, 0]}, "order": ["down", "up"], "style": "picture"}
 
 
 def test_picture_types() -> None:
