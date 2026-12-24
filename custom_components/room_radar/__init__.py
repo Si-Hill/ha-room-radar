@@ -1,7 +1,7 @@
 """Room Radar: a sidebar panel that shows who is in which room, on top of Bermuda.
 
-Room Radar has no devices or entities of its own. Bermuda does the tracking. Room Radar adds floor plans, a
-calibration wizard and a view of the Bluetooth proxies.
+Bermuda does the tracking. Room Radar adds floor plans, a calibration wizard, a view of the Bluetooth proxies and a
+sensor for each phone with the room shown on the plan. Bermuda's own entities are left alone.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from pathlib import Path
 from homeassistant.components.frontend import async_register_built_in_panel, async_remove_panel
 from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
+from homeassistant.const import Platform
 from homeassistant.core import HomeAssistant
 
 from . import websocket_api
@@ -30,6 +31,7 @@ from .const import (
 from .http_api import PlanImageView
 from .manager import RoomRadar, async_remove_all
 
+PLATFORMS = [Platform.SENSOR]
 _PANEL_JS = Path(__file__).parent / "frontend" / f"{PANEL_ELEMENT}.js"
 _MANIFEST = Path(__file__).parent / "manifest.json"
 
@@ -52,6 +54,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     radar = RoomRadar(hass)
     await radar.async_start()
     domain_data["radar"] = radar
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     _register_panel(hass, entry, domain_data["version"])
     entry.async_on_unload(entry.add_update_listener(_async_options_updated))
     return True
@@ -83,7 +86,9 @@ async def _async_options_updated(hass: HomeAssistant, entry: ConfigEntry) -> Non
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Remove the sidebar panel."""
+    """Remove the sidebar panel and the sensors."""
+    if not await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
+        return False
     async_remove_panel(hass, PANEL_URL_PATH)
     if radar := hass.data[DOMAIN].pop("radar", None):
         radar.async_stop()

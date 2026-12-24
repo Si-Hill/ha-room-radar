@@ -50,6 +50,9 @@ FRESH_SECONDS = 30  # a reading older than this says nothing about where someone
 OFFLINE_SECONDS = 120  # a proxy that has heard nothing at all for this long counts as offline
 WARN_AFTER_SECONDS = 300  # how long it must stay offline before a repair is raised
 CHECK_INTERVAL_SECONDS = 60
+# How often rooms are worked out, whether or not anybody is looking. Each time is one read of Bermuda.
+UPDATE_SECONDS = 3
+AWAY = "Away"  # what a room sensor says for a phone that has left
 SNAPSHOT_SECONDS = 1.0  # several open panels share one read of Bermuda
 
 # Bermuda's option names and defaults (custom_components/bermuda/const.py).

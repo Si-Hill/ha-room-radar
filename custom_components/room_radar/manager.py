@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from datetime import datetime, timedelta
 from hashlib import blake2b
 from math import dist, exp, log10
@@ -25,6 +25,7 @@ from homeassistant.util import dt as dt_util
 
 from . import bermuda
 from .const import (
+    AWAY,
     BERMUDA_DEFAULT_REF_POWER,
     BERMUDA_DOMAIN,
     BERMUDA_REF_POWER,
@@ -51,6 +52,7 @@ from .const import (
     STEADY_SECONDS,
     STORAGE_KEY,
     STORAGE_VERSION,
+    UPDATE_SECONDS,
     WARN_AFTER_SECONDS,
 )
 from .pins import SILENT, match
@@ -89,7 +91,12 @@ class RoomRadar:
         self._pinned: dict[str, tuple[str, str]] = {}  # per person: the floor and room their pins put them in
         # Per person: what was last shown, when, and since when the other floor has been the choice and clearly so.
         self._shown: dict[str, tuple[dict[str, Any], float, float | None, float | None]] = {}
-        self._stop: CALLBACK_TYPE | None = None
+        # The one answer to who is where, for the panel and the sensors alike, and the read of Bermuda it came from.
+        self.live: dict[str, Any] | None = None
+        self._live_from: float | None = None
+        self._listeners: list[Callable[[], None]] = []
+        self._updating = False
+        self._stop: list[CALLBACK_TYPE] = []
 
     async def async_start(self) -> None:
         stored = await self._store.async_load() or {}
@@ -107,19 +114,23 @@ class RoomRadar:
         }
         if not stored:
             await self.async_save()
-        self._stop = async_track_time_interval(
-            self.hass, self.async_check_proxies, timedelta(seconds=CHECK_INTERVAL_SECONDS)
-        )
+        self._stop = [
+            async_track_time_interval(self.hass, action, timedelta(seconds=seconds))
+            for action, seconds in (
+                (self.async_check_proxies, CHECK_INTERVAL_SECONDS),
+                (self.async_update, UPDATE_SECONDS),
+            )
+        ]
 
     @callback
     def async_stop(self) -> None:
-        if self._stop:
-            self._stop()
-            self._stop = None
+        while self._stop:
+            self._stop.pop()()
         for proxy in self.data.get("proxies", {}):
             ir.async_delete_issue(self.hass, DOMAIN, f"proxy_offline_{proxy}")
 
     async def async_save(self) -> None:
+        self._live_from = None  # work everybody out again
         self._guesses.clear()
         self._pinned.clear()
         self._shown.clear()
@@ -265,13 +276,56 @@ class RoomRadar:
         return "not_loaded" if self.hass.config_entries.async_entries(BERMUDA_DOMAIN) else "missing"
 
     async def async_live(self) -> dict[str, Any]:
-        """Who is where, and how the proxies are."""
+        """Who is where, and how the proxies are. Worked out once for each read of Bermuda."""
         snapshot = await self.async_snapshot()
-        return {
+        if self.live is not None and self._live_from == self._snapshot_at:
+            return self.live
+        self._live_from = self._snapshot_at
+        self.live = {
             "bermuda": self.bermuda_status(),
             "people": [self._person(t) for t in snapshot.tracked] if snapshot else [],
             "proxies": [self._proxy(p) for p in self.data["proxies"]],
         }
+        return self.live
+
+    async def async_update(self, _now: datetime | None = None) -> None:
+        """Work out where everybody is, and tell the sensors."""
+        if self._updating:  # Bermuda is slow to answer
+            return
+        self._updating = True
+        try:
+            await self.async_live()
+        finally:
+            self._updating = False
+        for listener in list(self._listeners):
+            listener()
+
+    @callback
+    def async_add_listener(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
+        self._listeners.append(listener)
+        return lambda: self._listeners.remove(listener)
+
+    def room(self, person: Mapping[str, Any]) -> tuple[str | None, dict[str, Any]]:
+        """The room to report for somebody, as the panel lists it, and how it was found."""
+        if not person["home"]:
+            # A phone not heard since Home Assistant started is unknown rather than gone, so that a restart
+            # doesn't look like somebody leaving.
+            return (None if person["age"] is None else AWAY), {"floor": None, "area_id": None, "source": None}
+        guess = person["guess"]
+        area_id = guess.get("area_id") if guess else person["area_id"]
+        area = ar.async_get(self.hass).async_get_area(area_id) if area_id else None
+        floor = person["position"]["floor_id"] if person["position"] else self.area_floor(area_id)
+        source = "bermuda"
+        if guess:
+            source = "held" if guess.get("held") else "pin" if guess.get("pin") else "distances"
+        return (
+            area.name if area else guess["name"] if guess else None,
+            {
+                "floor": next((f["name"] for f in self.floors() if f["id"] == floor), None),
+                "area_id": area_id,
+                "source": source,
+            },
+        )
 
     def _person(self, tracked: bermuda.Tracked) -> dict[str, Any]:
         key = self.key(tracked.address)

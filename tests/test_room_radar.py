@@ -579,3 +579,35 @@ async def test_a_floor_that_stays_the_choice_is_taken_in_the_end(hass: HomeAssis
     assert await floor(0, "Hall") == "down"
     assert [await floor(after, "Attic") for after in range(10, 100, 20)] == ["down"] * 5
     assert await floor(110, "Attic") == "up"
+
+
+async def test_each_phone_has_a_room_sensor(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home)
+    entry = hass.config_entries.async_entries(DOMAIN)[0]
+
+    def sensors() -> list:
+        return [s for s in hass.states.async_all("sensor") if s.entity_id.startswith("sensor.room_radar_")]
+
+    async def update(**extra):
+        bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 1)], **extra)
+        radar.async_forget_snapshot()
+        await radar.async_update()
+        await hass.async_block_till_done()
+
+    await update()
+    [state] = sensors()
+    assert state.entity_id == "sensor.room_radar_test_phone_room"
+    assert state.state == "Hall"
+    assert state.attributes["floor"] == "Down" and state.attributes["source"] == "bermuda"
+    written = state.last_reported
+    await update()
+    assert sensors()[0].last_reported == written  # nothing changed, so nothing written
+    await update(zone="not_home")
+    assert sensors()[0].state == "Away"
+    await update(zone="not_home", last_seen=0)  # not heard since starting
+    assert sensors()[0].state == "unknown"
+    radar.data["people"][radar.key(PHONE)] = {"hidden": True}
+    await radar.async_save()
+    await update()
+    assert sensors()[0].state == "unavailable"
+    assert await hass.config_entries.async_unload(entry.entry_id)
