@@ -104,7 +104,75 @@ function traceRoom(rgba, w, h, sx, sy, reach) {
   if (!best || best.size < reach * reach / 4) return null;
   // Grow back what closing the doorways took off the edges.
   const near = away(best.seen), mask = Uint8Array.from(near, (d, i) => (d <= best.gap && !wall[i] ? 1 : 0));
-  return outline(mask, w, h, Math.max(3, reach / 7));
+  const found = outline(mask, w, h, Math.max(3, reach / 7));
+  if (!found) return null;
+  // What is left of the dark parts after shaving their edges is solid wall, not the thin lines of furniture and doors.
+  const thick = Math.max(1, Math.round(reach / 18)), solid = away(dark.map((v) => 1 - v)).map((d) => (d > thick ? 1 : 0));
+  return straighten(found, reach, solid, w);
+}
+
+/* Prefers long straight walls: dents left by furniture and door swings are filled and tiny bumps trimmed, as long
+   as no solid wall is swallowed, so that bay windows and real steps stay. */
+function straighten(corners, reach, solid, w) {
+  const slack = Math.max(3, reach / 7) * 1.5;
+  const area = (q) => Math.abs(q.reduce((sum, a, i) => { const b = q[(i + 1) % q.length]; return sum + a[0] * b[1] - b[0] * a[1]; }, 0)) / 2;
+  const inside = ([x, y], q) => {
+    let yes = false;
+    for (let i = 0; i < q.length; i++) {
+      const [x1, y1] = q[i], [x2, y2] = q[(i + 1) % q.length];
+      if ((y1 > y) !== (y2 > y) && x < ((x2 - x1) * (y - y1)) / (y2 - y1) + x1) yes = !yes;
+    }
+    return yes;
+  };
+  const onEdge = ([x, y], q) => q.some((a, i) => {
+    const b = q[(i + 1) % q.length], dx = b[0] - a[0], dy = b[1] - a[1];
+    const t = clamp(((x - a[0]) * dx + (y - a[1]) * dy) / (dx * dx + dy * dy || 1), 0, 1);
+    return Math.hypot(x - a[0] - t * dx, y - a[1] - t * dy) <= slack;
+  });
+  const side = (p, q, r) => Math.sign((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]));
+  const cross = (a, b, c, d) => side(a, b, c) * side(a, b, d) < 0 && side(c, d, a) * side(c, d, b) < 0;
+  const simple = (q) => q.every((a, i) => q.every((c, j) => j <= i + 1 || (i === 0 && j === q.length - 1) || !cross(a, q[i + 1], c, q[(j + 1) % q.length])));
+  const swallowsWall = (q, old) => {
+    const xs = q.map((p) => p[0]), ys = q.map((p) => p[1]);
+    let added = 0, wall = 0;
+    for (let y = Math.floor(Math.min(...ys)); y <= Math.max(...ys); y++) {
+      for (let x = Math.floor(Math.min(...xs)); x <= Math.max(...xs); x++) {
+        if (inside([x, y], q) && !inside([x, y], old)) { added++; wall += solid[y * w + x] || 0; }
+      }
+    }
+    return wall > added * 0.03;
+  };
+  // Tries to replace a run of corners with one right angle, or with nothing, biggest runs first.
+  const simpler = (p) => {
+    const n = p.length, was = area(p);
+    for (let k = Math.min(10, n - 2); k >= 1; k--) {
+      for (let i = 0; i < n; i++) {
+        const at = (j) => p[(i + j) % n], a = at(0), b = at(k + 1), gone = [], rest = [];
+        for (let j = 1; j <= k; j++) gone.push(at(j));
+        for (let j = k + 1; j <= n; j++) rest.push(at(j));
+        const tries = [];
+        for (const axis of [0, 1]) {
+          if (Math.abs(a[axis] - b[axis]) > slack) continue;
+          const level = Math.round((a[axis] + b[axis]) / 2), a2 = [...a], b2 = [...b];
+          a2[axis] = b2[axis] = level;
+          tries.push([a2, b2, []]);
+        }
+        if (k >= 2) tries.push([a, b, [[a[0], b[1]]]], [a, b, [[b[0], a[1]]]]);
+        for (const [a2, b2, turn] of tries) {
+          const q = [b2, ...rest.slice(1, -1), a2, ...turn];
+          if (q.length < 4 || q.length >= n || !simple(q)) continue;
+          const more = area(q) - was; // a dent of up to about 2 m², or a bump too small to be a bay
+          const fits = more > 0 ? more <= reach * reach * 5.5 && gone.every((g) => inside(g, q) || onEdge(g, q))
+            : -more <= reach * reach && gone.every((g) => !inside(g, q) || onEdge(g, q));
+          if (fits && !swallowsWall(q, p)) return q;
+        }
+      }
+    }
+    return null;
+  };
+  let points = corners, next;
+  while ((next = simpler(points))) points = next;
+  return points;
 }
 
 /* The outer edge of a blob of pixels as a few corners, with nearly level and upright walls made so. */
@@ -638,10 +706,10 @@ class RoomRadarPanel extends HTMLElement {
       shapes += `<polyline class="draft" points="${points.map((p) => p.join(",")).join(" ")}"/>`;
       over += points.map((p, i) => `<span class="handle draftpt${i === 0 && points.length > 2 ? " close" : ""}" style="${this._at(plan, ...p)}"></span>`).join("");
     }
-    const room = this._mode === "rooms" && !d && plan.rooms.find((r) => r.id === this._selected);
+    const room = this._mode === "rooms" && !d?.points && !d?.rect && plan.rooms.find((r) => r.id === this._selected);
     if (room) {
       // Halfway along each wall that is long enough, a smaller handle to pull a new corner out of.
-      const least = (44 * plan.width) / (map.clientWidth || plan.width);
+      const least = (28 * plan.width) / (map.clientWidth || plan.width);
       over += room.points.map((p, i) => {
         const q = room.points[(i + 1) % room.points.length];
         return Math.hypot(q[0] - p[0], q[1] - p[1]) < least ? "" : `<span class="handle mid" data-mid="${i}" style="${this._at(plan, (p[0] + q[0]) / 2, (p[1] + q[1]) / 2)}"></span>`;
@@ -660,9 +728,9 @@ class RoomRadarPanel extends HTMLElement {
       if (n === 2) return "Type how long that is in real life.";
       return plan.metres_per_px ? "Tap two points that you know the distance between to set the scale again." : "Tap the two ends of something you know the length of, such as a wall. Longer is more accurate.";
     }
-    if (this._mode === "rooms" && !n && this._selected) return "Drag a corner to move it, or drag a small dot on a wall to add one. Tap a corner to remove it.";
+    if (this._mode === "rooms" && !n && this._selected && plan.rooms.some((r) => r.id === this._selected)) return "Drag a corner to move it. Tap or drag a + to add one. Tap a corner, then Remove, to take it away.";
     if (this._mode === "rooms" && !n && this._tracing) return "Tap a clear part of a room, away from its name.";
-    if (this._mode === "rooms") return n ? (n > 2 ? "Tap the first corner again to finish." : "Tap the next corner.") : "Drag across a room to draw a rectangle, or tap each corner of an odd-shaped one. Tap a room to change it.";
+    if (this._mode === "rooms") return n ? (n > 2 ? "Tap the first corner again to finish." : "Tap the next corner.") : "Drag across a room to draw a rectangle, or tap each corner of an odd-shaped one. To change a room’s shape, tap it.";
     return this._placing ? `Tap where ${this._proxyName(this._placing)} is.` : "Choose a proxy from the list, then tap where it is. Drag one to move it.";
   }
 
@@ -761,7 +829,17 @@ class RoomRadarPanel extends HTMLElement {
     if (!g) return;
     const plan = this._plan(this._floor);
     if (g.moved && (g.proxy || g.corner != null)) { this._drag = null; this._savePlan(); this._drawEditor(); this._drawSide(); return; }
-    if (g.corner != null || g.mid != null) { this._drag = null; this._corner = g.corner; this._drawEditor(); this._drawSide(); return; }
+    if (g.mid != null) { // a tap on a plus adds the corner where it is
+      const points = plan.rooms.find((r) => r.id === this._selected).points, p = points[g.mid], q = points[(g.mid + 1) % points.length];
+      this._drag = null;
+      if (points.length < 100) {
+        points.splice(g.mid + 1, 0, [Math.round((p[0] + q[0]) / 2), Math.round((p[1] + q[1]) / 2)]);
+        this._corner = g.mid + 1;
+        this._savePlan(); this._drawEditor(); this._drawSide();
+      }
+      return;
+    }
+    if (g.corner != null) { this._drag = null; this._corner = g.corner; this._drawEditor(); this._drawSide(); return; }
     const at = this._point(e, this._mode === "rooms");
     this._drag = null;
     if (this._mode === "scale") {
@@ -781,10 +859,12 @@ class RoomRadarPanel extends HTMLElement {
       const box = this._main.querySelector(".map.editing").clientWidth, least = (12 * plan.width) / box;
       if (Math.abs(x1 - x2) < least || Math.abs(y1 - y2) < least) { this._drawEditor(); return; } // a slip, not a room
       this._addRoom([[x1, y1], [x2, y1], [x2, y2], [x1, y2]]);
-    } else if (!g.moved && this._tracing) {
+    } else if (!g.moved && this._tracing && !g.room) {
+      this._tracing = false;
       this._trace(at);
     } else if (!g.moved) {
       this._corner = null;
+      this._tracing = false;
       const points = this._draft?.points || [];
       if (!points.length && g.room) { this._selected = this._selected === g.room ? null : g.room; this._draft = null; }
       else if (points.length > 2 && this._near(points[0], e)) { this._addRoom(points); return; }
@@ -823,7 +903,8 @@ class RoomRadarPanel extends HTMLElement {
   _addRoom(points) {
     const plan = this._plan(this._floor), id = newId();
     plan.rooms.push({ id, name: `Room ${plan.rooms.length + 1}`, area_id: null, points });
-    this._selected = null;
+    this._selected = id;
+    this._corner = null;
     this._draft = { naming: id };
     this._savePlan();
   }
@@ -1900,7 +1981,7 @@ label:focus-within:has(input[type=file]){outline:2px solid var(--go);outline-off
 .cardhead{display:flex;align-items:center;gap:4px;margin-bottom:10px}.cardhead h2{margin:0}.grip{cursor:grab;touch-action:none;margin-left:-8px}.moving{outline:2px solid var(--go);opacity:.8}.moving .grip{cursor:grabbing}
 .align{margin-left:auto}.gap{margin-top:18px}.num{width:68px;padding:5px 6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);text-align:right}
 .stackmap{position:relative;width:100%;background:#fff;border-radius:8px;overflow:hidden;cursor:grab;touch-action:none;user-select:none;-webkit-user-select:none}.stackmap:active{cursor:grabbing}
-.handle.mid{width:9px;height:9px;opacity:.75;cursor:copy}.handle.picked{background:#d32f2f;border-color:#fff}
+.handle.mid{width:18px;height:18px;border-width:2px;cursor:copy;pointer-events:auto;touch-action:none}.handle.mid::before{content:"+";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:700;line-height:1;color:#2f7fd6}.handle.mid::after{content:"";position:absolute;inset:-8px}.handle.drag{z-index:1}.handle.picked{background:#d32f2f;border-color:#fff}
 .look{display:inline-flex;align-items:center;gap:8px;margin:0}.look select{width:auto}
 .map.look-light{background:#fff}.map.look-dark{background:#111418}.map.look-blueprint{background:#0e2f57}
 .map.look-light .room{fill:#f6f4ef;fill-opacity:1;stroke:#222;stroke-opacity:1;stroke-width:4;stroke-linejoin:round}
