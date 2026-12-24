@@ -33,5 +33,8 @@ jobs:
         with:
           python-version: "3.14"
       - run: pip install pytest-homeassistant-custom-component
-      - run: pip list | grep -i -E "^(homeassistant|pytest-homeassistant-custom-component) "
+      # Home Assistant installs habluetooth at run time, at the version it pins; without the pin
+      # pip picks a newer one that the test fixtures do not work with.
+      - run: pip install -c "$(python -c 'import homeassistant, pathlib; print(pathlib.Path(homeassistant.__file__).parent / "package_constraints.txt")')" habluetooth
+      - run: pip list | grep -i -E "^(homeassistant|pytest-homeassistant-custom-component|habluetooth) "
       - run: pytest -q tests
