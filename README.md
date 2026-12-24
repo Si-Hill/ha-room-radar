@@ -6,7 +6,7 @@ Room Radar adds a page to the Home Assistant sidebar that shows who is in which 
 
 | Page | What it does |
 | --- | --- |
-| **Live** | A floor plan for each floor with everyone on it, and a list of who is where, with the distance to each proxy. Drag the floors into the order you like. **Show distances** draws a dashed circle around each proxy for the person you click. |
+| **Live** | A floor plan for each floor with everyone on it, and a list of who is where, with the distance to each proxy. Drag the floors into the order you like. **Show distances** draws a dashed circle around each proxy for the person you click. **3D** shows the floors on top of each other, and the circles become spheres. |
 | **Floor plans** | Upload a picture of a floor, tap two points to set its scale, drag to mark the rooms, and place your proxies. Set how high the rooms and proxies are, and use **Align plans** to line the floors up. |
 | **Proxies** | Whether each proxy is online, its Wi-Fi signal and how long it has been running. Home Assistant shows a repair if one stays offline for five minutes. |
 | **Calibration** | A wizard that measures each proxy with your phone, shows the old and new values, and saves them to Bermuda. One button goes back. |

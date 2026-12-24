@@ -22,6 +22,9 @@ const WEAK_WIFI = -75;
 const MAX_PICTURE = 2400; // pixels; larger pictures are made smaller before uploading
 const ROOM_HEIGHT = 2.5; // metres; the same defaults as in const.py
 const PROXY_HEIGHT = 1;
+const PHONE_HEIGHT = 1;
+const FLOOR_THICKNESS = 0.3;
+const VIEW_KEY = "room-radar-3d"; // each device remembers which view it had
 const COLORS = ["#2f7fd6", "#d9622b", "#2a9d62", "#a04fc4", "#c2366b", "#0f8f9c", "#8a6d1f", "#5a63d8"];
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -59,6 +62,8 @@ const ICONS = {
   ruler: "M3 15L15 3l6 6L9 21zM8 10l2 2M11 7l2 2M5 13l2 2",
   grip: "M9 5v.1M15 5v.1M9 12v.1M15 12v.1M9 19v.1M15 19v.1",
   layers: "M12 4l9 5-9 5-9-5zM3 14l9 5 9-5",
+  plus: "M12 5v14M5 12h14",
+  minus: "M5 12h14",
   up: "M12 19V5M6 11l6-6 6 6",
   down: "M12 5v14M6 13l6 6 6-6",
   room: "M5 5h14v14H5zM5 5v.1M19 5v.1M19 19v.1M5 19v.1",
@@ -66,6 +71,8 @@ const ICONS = {
 const icon = (name) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name]}"/></svg>`;
 
 const TABS = [["live", "Live", "live"], ["plans", "Floor plans", "plan"], ["proxies", "Proxies", "proxy"], ["calibrate", "Calibration", "tune"]];
+
+const FIRST_VIEW = { yaw: -0.5, pitch: 0.75, zoom: 1 }; // radians; a pitch of 0 looks from the side
 
 class RoomRadarPanel extends HTMLElement {
   constructor() {
@@ -83,6 +90,10 @@ class RoomRadarPanel extends HTMLElement {
     this._ranging = false; // whether distances are drawn on the plans,
     this._rangeFor = null; // and whose
     this._aligning = null; // what the Align plans page is changing
+    try { this._is3d = localStorage.getItem(VIEW_KEY) === "1"; } catch { this._is3d = false; }
+    this._cam = { ...FIRST_VIEW }; // where the 3D view is seen from
+    this._only = null; // the one floor shown in 3D, or null for all
+    this._ink = {}; // picture name -> its lines on a see-through background, for 3D
   }
 
   set hass(hass) {
@@ -108,6 +119,8 @@ class RoomRadarPanel extends HTMLElement {
     document.removeEventListener("visibilitychange", this._onVisible);
     for (const url of Object.values(this._images)) if (typeof url === "string") URL.revokeObjectURL(url);
     this._images = {};
+    this._ink = {};
+    this._closeStage();
   }
 
   get _admin() { return !!this._hass?.user?.is_admin; }
@@ -201,6 +214,7 @@ class RoomRadarPanel extends HTMLElement {
   }
 
   _render() {
+    this._closeStage();
     const tabs = this._admin ? TABS : TABS.filter(([id]) => id === "live" || id === "proxies");
     if (!tabs.some(([id]) => id === this._tab)) this._tab = "live";
     this.shadowRoot.querySelector("nav").innerHTML = tabs
@@ -230,7 +244,7 @@ class RoomRadarPanel extends HTMLElement {
   /* Only what changes with every reading. The rest of the page, with its inputs, is left alone. */
   _renderLive() {
     this._renderNotice();
-    if (this._tab === "live") { this._drawPeople(); this._drawWho(); }
+    if (this._tab === "live") { this._drawPeople(); this._drawStage(); this._drawWho(); }
     if (this._tab === "proxies") this._renderProxies();
     if (this._tab === "calibrate" && this._wizard?.step === "check") this._drawCheckNow();
   }
@@ -256,11 +270,12 @@ class RoomRadarPanel extends HTMLElement {
     this._main.innerHTML = `
       ${todo ? `<section class="card setup"><h2>Set up your floor plans</h2><ol>${steps.map(([name, done, mode]) => `<li class="${done ? "done" : ""}">${done ? icon("check") : `<span class="dot"></span>`}<button class="link" data-act="setup" data-mode="${mode}">${name}</button></li>`).join("")}</ol></section>` : ""}
       <div class="live ${shown.length ? "" : "noplans"}">
-        <div>${shown.length ? `<div class="bar"><label class="switch"><input type="checkbox" role="switch" data-field="ranging" ${this._ranging ? "checked" : ""}><i></i>Show distances</label><span class="hint" id="rangehint" role="status"></span></div>` : ""}
-        <div class="maps">${shown.map((f) => `<section class="card" data-card="${esc(f.id)}"><div class="cardhead">${grip(f)}<h2>${esc(f.name)}</h2></div>${this._mapHtml(f.id)}</section>`).join("")}</div></div>
+        <div>${shown.length ? `<div class="bar"><div class="seg" role="group" aria-label="View"><button data-act="view" data-id="plans" aria-pressed="${!this._is3d}">Plans</button><button data-act="view" data-id="3d" aria-pressed="${this._is3d}">3D</button></div><label class="switch"><input type="checkbox" role="switch" data-field="ranging" ${this._ranging ? "checked" : ""}><i></i>Show distances</label><span class="hint" id="rangehint" role="status"></span></div>` : ""}
+        ${this._is3d && shown.length ? this._stageHtml() : `<div class="maps">${shown.map((f) => `<section class="card" data-card="${esc(f.id)}"><div class="cardhead">${grip(f)}<h2>${esc(f.name)}</h2></div>${this._mapHtml(f.id)}</section>`).join("")}</div>`}</div>
         <section class="card who" aria-live="off"></section>
       </div>`;
     this._loadImages();
+    this._openStage();
     this._drawPeople();
     this._drawWho();
   }
@@ -351,7 +366,7 @@ class RoomRadarPanel extends HTMLElement {
       : !p.home ? `${name} is away.` : !p.area_id ? `${name} isn't near a proxy, so there is nothing to draw.`
       : !p.position ? `There is no plan for the floor ${name} is on.` : !this._plan(p.position.floor_id)?.metres_per_px ? "Set the scale of this plan first."
       : !ranges.length ? `No proxy on the plan hears ${name} right now.`
-      : `The circles should cross at or near ${name}. The wider they miss each other, the rougher the spot.${ranges.some((r) => !r.same_floor) ? " Dotted ones are from another floor." : ""}`;
+      : `The ${this._is3d ? "spheres" : "circles"} should meet at or near ${name}. The wider they miss each other, the rougher the spot.${ranges.some((r) => !r.same_floor) ? " Dotted ones are from another floor." : ""}`;
     if (hint._html !== text) { hint._html = text; hint.innerHTML = text; }
   }
 
@@ -566,6 +581,7 @@ class RoomRadarPanel extends HTMLElement {
     if (e.button) return;
     const grip = e.target.closest(".grip");
     if (grip) { e.preventDefault(); grip.focus({ preventScroll: true }); this._dragCard(grip); return; }
+    if (e.target.closest(".stage")) { this._stageDown(e); return; }
     if (e.target.closest(".stackmap")) { this._alignDown(e); return; }
     if (!e.target.closest(".map.editing")) return;
     e.preventDefault();
@@ -688,6 +704,247 @@ class RoomRadarPanel extends HTMLElement {
     return { blob, width: canvas.width, height: canvas.height };
   }
 
+  /* The 3D view. A canvas and some plain geometry: the view has no perspective, so a picture lying on a floor is only
+   * skewed, and a sphere is always a circle. Everything is in metres: x and y as on the plans, z upwards. */
+
+  _stageHtml() {
+    const floors = this._house();
+    if (!floors.length) return `<section class="card empty"><h2>No scale yet</h2><p>The 3D view needs to know how large your plans are.</p>${this._admin ? `<button class="btn go" data-act="setup" data-mode="scale">Set the scale</button>` : ""}</section>`;
+    if (!floors.some((f) => f.id === this._only)) this._only = null;
+    const chip = (id, name) => `<button class="chip" data-act="only" data-id="${esc(id)}" aria-pressed="${id === (this._only || "")}">${esc(name)}</button>`;
+    return `<section class="card"><div class="stagebar">${floors.length > 1 ? `<div class="chips">${chip("", "All floors")}${this._shownFloors().filter((f) => floors.some((x) => x.id === f.id)).map((f) => chip(f.id, f.name)).join("")}</div>` : ""}
+        <div class="zoom"><button class="ic" data-act="zoom" data-id="1.25" aria-label="Zoom in">${icon("plus")}</button><button class="ic" data-act="zoom" data-id="0.8" aria-label="Zoom out">${icon("minus")}</button><button class="btn small" data-act="front">Reset</button></div></div>
+      <canvas class="stage" tabindex="0" role="application" aria-label="Your home in 3D. The arrow keys turn it, plus and minus zoom. The list has the same people as text."></canvas>
+      <p class="hint">Drag to turn it.${floors.some((f) => !f.aligned) && floors.length > 1 ? ` The plans aren't aligned yet, so the floors may not sit right on each other. ${this._admin ? `<button class="link" data-act="goalign">Align plans</button>` : ""}` : ""}</p></section>`;
+  }
+
+  /* Every floor with a scale, from the lowest up, and where it is in the house. */
+  _house() {
+    const { align } = this._config.layout, all = this._config.floors.filter((f, _, list) => f.id !== "_home" || list.length === 1);
+    let z = 0;
+    const floors = [];
+    for (const f of all) {
+      const plan = this._plan(f.id), height = plan?.room_height ?? ROOM_HEIGHT;
+      if (plan?.metres_per_px) {
+        const s = plan.metres_per_px, points = plan.rooms.length ? plan.rooms.flatMap((r) => r.points) : [[0, 0], [plan.width, plan.height]];
+        const box = [0, 1].map((i) => points.map((p) => p[i] * s)).map((v) => [Math.min(...v), Math.max(...v)]);
+        floors.push({ id: f.id, name: f.name, plan, s, z, height, box, at: align[f.id], aligned: !!align[f.id] });
+      }
+      z += height + FLOOR_THICKNESS;
+    }
+    // A floor that isn't lined up goes over the middle of one that is.
+    const base = floors.find((f) => f.aligned) || floors[0];
+    if (base) base.at ??= [0, 0];
+    const middle = (f, i) => (f.box[i][0] + f.box[i][1]) / 2;
+    for (const f of floors) f.at ??= [0, 1].map((i) => base.at[i] + middle(base, i) - middle(f, i));
+    return floors;
+  }
+
+  _openStage() {
+    const canvas = this._main.querySelector(".stage");
+    if (!canvas) return;
+    const floors = this._house(), span = (i) => [Math.min(...floors.map((f) => f.at[i] + f.box[i][0])), Math.max(...floors.map((f) => f.at[i] + f.box[i][1]))];
+    const [x, y] = [span(0), span(1)], top = Math.max(...floors.map((f) => f.z + f.height));
+    const stage = (this._stage = { canvas, floors, hits: [], now: {}, middle: [(x[0] + x[1]) / 2, (y[0] + y[1]) / 2, top / 2],
+      across: Math.hypot(x[1] - x[0], y[1] - y[0]), top, still: matchMedia("(prefers-reduced-motion:reduce)").matches });
+    stage.watch = new ResizeObserver(() => this._drawStage());
+    stage.watch.observe(canvas);
+    for (const f of floors) this._inkFor(f).then(() => this._drawStage(), () => {}); // without its picture, a floor still has its rooms
+  }
+
+  _closeStage() {
+    if (!this._stage) return;
+    this._stage.watch.disconnect();
+    cancelAnimationFrame(this._stage.frame);
+    this._stage = null;
+  }
+
+  /* Only the dark parts of a picture, so that you can see through a floor. */
+  async _inkFor({ id, plan }) {
+    const name = plan.image;
+    if (this._ink[name]) return;
+    this._images[name] ||= this._fetchImage(id);
+    try { this._images[name] = await this._images[name]; } catch (err) { delete this._images[name]; throw err; }
+    const img = new Image();
+    img.src = this._images[name];
+    await img.decode();
+    const ratio = Math.min(1, 1400 / Math.max(img.naturalWidth, img.naturalHeight)), canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(img.naturalWidth * ratio));
+    canvas.height = Math.max(1, Math.round(img.naturalHeight * ratio));
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+    const pixels = ctx.getImageData(0, 0, canvas.width, canvas.height), d = pixels.data;
+    for (let i = 0; i < d.length; i += 4) d[i + 3] = (d[i + 3] * (255 - Math.min(d[i], d[i + 1], d[i + 2]))) / 255;
+    ctx.putImageData(pixels, 0, 0);
+    this._ink[name] = canvas;
+  }
+
+  _turn(yaw, pitch, zoom = 1) {
+    const c = this._cam;
+    c.yaw += yaw;
+    c.pitch = clamp(c.pitch + pitch, 0.15, Math.PI / 2);
+    c.zoom = clamp(c.zoom * zoom, 0.4, 6);
+    this._drawStage();
+  }
+
+  _stageDown(e) {
+    const canvas = e.target, start = [e.clientX, e.clientY];
+    let [x, y] = start, moved = false;
+    const move = (m) => {
+      if (!moved && Math.hypot(m.clientX - start[0], m.clientY - start[1]) < 6) return;
+      moved = true;
+      this._turn(-(m.clientX - x) * 0.008, (m.clientY - y) * 0.008);
+      [x, y] = [m.clientX, m.clientY];
+    };
+    const end = (m) => {
+      for (const [type, fn] of [["pointermove", move], ["pointerup", end], ["pointercancel", end]]) canvas.removeEventListener(type, fn);
+      if (moved || m.type !== "pointerup" || !this._ranging || !this._stage) return;
+      const box = canvas.getBoundingClientRect(), far = (h) => Math.hypot(h.x - m.clientX + box.left, h.y - m.clientY + box.top);
+      const hit = this._stage.hits.filter((h) => far(h) < 22).sort((a, b) => far(a) - far(b))[0];
+      if (!hit) return;
+      this._rangeFor = this._rangeFor === hit.id ? null : hit.id;
+      this._open = new Set(this._rangeFor ? [hit.id] : []);
+      this._drawPeople(); this._drawStage(); this._drawWho();
+    };
+    for (const [type, fn] of [["pointermove", move], ["pointerup", end], ["pointercancel", end]]) canvas.addEventListener(type, fn);
+    canvas.setPointerCapture(e.pointerId);
+  }
+
+  _drawStage() {
+    const st = this._stage;
+    if (!st || st.frame) return;
+    st.frame = requestAnimationFrame((time) => {
+      st.frame = null;
+      if (this._stage === st && this._paintStage(st, time)) this._drawStage(); // somebody is still on the move
+    });
+  }
+
+  /* Moves a number a little closer to where it should be, so that people walk instead of jump. */
+  _glide(st, key, want, share) {
+    const old = st.now[key];
+    let next = want;
+    if (old && !st.still && old.length === want.length) {
+      next = want.map((v, i) => old[i] + (v - old[i]) * share);
+      if (want.every((v, i) => Math.abs(v - next[i]) < 0.01)) next = want; else st.moving = true;
+    }
+    return (st.now[key] = next);
+  }
+
+  _paintStage(st, time) {
+    const { canvas, floors } = st, w = canvas.clientWidth, h = canvas.clientHeight, dpr = window.devicePixelRatio || 1;
+    if (!w || !h) return false;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) { canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+    const share = 1 - Math.exp(-Math.min(100, time - (st.time || time)) / 350);
+    st.time = time;
+    st.moving = false;
+    st.hits = [];
+    const ctx = canvas.getContext("2d"), { yaw, pitch, zoom } = this._cam;
+    const [cos, sin, lie, stand] = [Math.cos(yaw), Math.sin(yaw), Math.sin(pitch), Math.cos(pitch)];
+    const k = zoom * 0.94 * Math.min(w / st.across, h / (st.across * 0.72 + st.top * 0.72)); // pixels per metre
+    const to = (x, y, z) => {
+      const [dx, dy, dz] = [x - st.middle[0], y - st.middle[1], z - st.middle[2]];
+      return [w / 2 + (dx * cos - dy * sin) * k, h / 2 + (dx * sin + dy * cos) * lie * k - dz * stand * k];
+    };
+    const path = (points) => { ctx.beginPath(); points.forEach((p, i) => ctx[i ? "lineTo" : "moveTo"](...p)); ctx.closePath(); };
+    const flat = (x, y, z, r) => { ctx.beginPath(); ctx.ellipse(...to(x, y, z), r * k, r * k * lie, 0, 0, 7); }; // a circle lying down
+    const label = (text, x, y, bold) => {
+      ctx.font = `${bold ? 600 : 400} 12px ${getComputedStyle(this).fontFamily}`;
+      const wide = ctx.measureText(text).width + 10;
+      ctx.fillStyle = "rgba(255,255,255,.88)";
+      ctx.beginPath(); ctx.roundRect(x - wide / 2, y - 8, wide, 16, 5); ctx.fill();
+      ctx.fillStyle = "#1c1c1c"; ctx.textAlign = "center"; ctx.textBaseline = "middle"; ctx.fillText(text, x, y + 0.5);
+    };
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    const ranged = this._ranged(), ranges = (ranged?.area_id && ranged.position && ranged.ranges) || [];
+    const seen = (f) => !this._only || this._only === f.id;
+    const marks = [], people = [];
+    for (const f of floors) {
+      const { plan, s, z } = f, strong = seen(f), spot = (x, y, up = 0) => to(f.at[0] + x * s, f.at[1] + y * s, z + up);
+      ctx.globalAlpha = strong ? 1 : 0.18;
+      for (const room of plan.rooms) {
+        const ground = room.points.map((p) => spot(...p));
+        path(ground);
+        ctx.fillStyle = "rgba(255,255,255,.55)"; ctx.fill();
+        ctx.fillStyle = "rgba(47,127,214,.13)"; ctx.fill();
+      }
+      const ink = this._ink[plan.image];
+      if (ink && strong) {
+        const [ox, oy] = spot(0, 0), mx = (s * k * plan.width) / ink.width, my = (s * k * plan.height) / ink.height;
+        ctx.setTransform(cos * mx * dpr, sin * lie * mx * dpr, -sin * my * dpr, cos * lie * my * dpr, ox * dpr, oy * dpr);
+        ctx.drawImage(ink, 0, 0);
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      ctx.lineWidth = 1;
+      for (const room of plan.rooms) {
+        const pts = room.points;
+        pts.forEach((p, i) => {
+          const q = pts[(i + 1) % pts.length];
+          path([spot(...p), spot(...q), spot(...q, f.height), spot(...p, f.height)]);
+          ctx.fillStyle = "rgba(47,127,214,.06)"; ctx.fill();
+          ctx.strokeStyle = "rgba(47,95,150,.4)"; ctx.stroke();
+        });
+      }
+      if (strong && (this._only || floors.length === 1)) {
+        for (const room of plan.rooms) {
+          const xs = room.points.map((p) => p[0]), ys = room.points.map((p) => p[1]);
+          label(this._roomName(room), ...spot((Math.min(...xs) + Math.max(...xs)) / 2, (Math.min(...ys) + Math.max(...ys)) / 2));
+        }
+      }
+      ctx.globalAlpha = 1;
+      for (const [id, p] of Object.entries(plan.proxies)) {
+        const range = ranges.find((r) => r.proxy === id);
+        if (strong || range) marks.push({ id, range, x: f.at[0] + p.x * s, y: f.at[1] + p.y * s, z: z + (p.z ?? PROXY_HEIGHT), floor: z });
+      }
+      for (const p of this._visible()) {
+        if (!p.area_id || p.position?.floor_id !== f.id || !(strong || p === ranged)) continue;
+        const [x, y, up] = this._glide(st, `p${p.id}`, [f.at[0] + p.position.x * s, f.at[1] + p.position.y * s, z + PHONE_HEIGHT], share);
+        people.push({ p, x, y, up, floor: z });
+      }
+    }
+
+    if (ranged) ctx.strokeStyle = ctx.fillStyle = this._color(ranged.id);
+    for (const m of marks) {
+      if (!m.range) continue;
+      const [x, y] = to(m.x, m.y, m.z), [r] = this._glide(st, `r${ranged.id}${m.id}`, [m.range.distance], share);
+      const shade = ctx.createRadialGradient(x - r * k * 0.35, y - r * k * 0.4, 0, x, y, r * k);
+      shade.addColorStop(0, "rgba(255,255,255,.12)"); shade.addColorStop(1, this._color(ranged.id));
+      ctx.lineWidth = 1.6;
+      ctx.setLineDash(m.range.same_floor ? [7, 5] : [2, 5]);
+      ctx.beginPath(); ctx.arc(x, y, r * k, 0, 7);
+      ctx.save(); ctx.globalAlpha = 0.1; ctx.fillStyle = shade; ctx.fill(); ctx.restore();
+      ctx.strokeStyle = this._color(ranged.id); ctx.stroke();
+      ctx.globalAlpha = 0.45; flat(m.x, m.y, m.z, r); ctx.stroke(); // its equator, which makes it look round
+      ctx.globalAlpha = 1;
+      ctx.setLineDash([]);
+    }
+    for (const m of marks) {
+      const [x, y] = to(m.x, m.y, m.z), off = this._proxy(m.id)?.online === false;
+      ctx.strokeStyle = off ? "#c62f2f" : "#3d5a75"; ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.moveTo(...to(m.x, m.y, m.floor)); ctx.lineTo(x, y); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, 6, 0, 7); ctx.fillStyle = "#fff"; ctx.fill(); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, 2, 0, 7); ctx.fillStyle = ctx.strokeStyle; ctx.fill();
+      if (m.range) label(metres(m.range.distance), x, y + 17, true);
+    }
+    people.sort((a, b) => to(a.x, a.y, a.up)[1] - to(b.x, b.y, b.up)[1]);
+    for (const { p, x, y, up, floor } of people) {
+      const at = to(x, y, up), color = this._color(p.id);
+      ctx.globalAlpha = ranged && ranged !== p ? 0.35 : 1;
+      ctx.fillStyle = "rgba(0,0,0,.22)"; flat(x, y, floor, 0.28); ctx.fill();
+      ctx.strokeStyle = color; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.moveTo(...to(x, y, floor)); ctx.lineTo(...at); ctx.stroke();
+      ctx.beginPath(); ctx.arc(...at, 14, 0, 7); ctx.fillStyle = color; ctx.fill();
+      ctx.strokeStyle = "#fff"; ctx.lineWidth = 2; ctx.stroke();
+      ctx.font = `600 12px ${getComputedStyle(this).fontFamily}`; ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.fillText(initials(p.name), at[0], at[1] + 0.5);
+      label(short(p.name), at[0], at[1] - 24);
+      ctx.globalAlpha = 1;
+      st.hits.push({ id: p.id, x: at[0], y: at[1] });
+    }
+    return st.moving;
+  }
+
   /* The order of the floors on the Live page */
 
   _dragCard(grip) {
@@ -729,6 +986,11 @@ class RoomRadarPanel extends HTMLElement {
 
   _key(e) {
     const step = { ArrowUp: [0, -1], ArrowDown: [0, 1], ArrowLeft: [-1, 0], ArrowRight: [1, 0] }[e.key];
+    if (e.target.closest(".stage") && (step || "+=-".includes(e.key))) {
+      e.preventDefault();
+      if (step) this._turn(step[0] * 0.1, -step[1] * 0.1); else this._turn(0, 0, e.key === "-" ? 1 / 1.25 : 1.25);
+      return;
+    }
     if (!step) return;
     if (e.target.closest(".grip")) {
       e.preventDefault();
@@ -1025,8 +1287,22 @@ class RoomRadarPanel extends HTMLElement {
         if (!this._ranging) break;
         this._rangeFor = this._rangeFor === id ? null : id;
         this._open = new Set(this._rangeFor ? [id] : []);
-        this._drawPeople(); this._drawWho();
+        this._drawPeople(); this._drawStage(); this._drawWho();
         break;
+      case "view":
+        this._is3d = id === "3d";
+        try { localStorage.setItem(VIEW_KEY, this._is3d ? "1" : "0"); } catch { /* private browsing: it just isn't remembered */ }
+        this._render();
+        this._main.querySelector(`[data-act=view][data-id="${id}"]`)?.focus();
+        break;
+      case "only":
+        this._only = id || null;
+        for (const b of this._main.querySelectorAll("[data-act=only]")) b.setAttribute("aria-pressed", b.dataset.id === id);
+        this._drawStage();
+        break;
+      case "zoom": this._turn(0, 0, Number(id)); break;
+      case "front": this._cam = { ...FIRST_VIEW }; this._drawStage(); break;
+      case "goalign": go("plans"); this._startAlign(); break;
       case "align": this._startAlign(); break;
       case "alignfloor": this._aligning.upper = id; this._renderAlign(); break;
       case "raise": case "lower": {
@@ -1134,7 +1410,7 @@ class RoomRadarPanel extends HTMLElement {
       this._ranging = e.target.checked;
       this._rangeFor = null;
       this._open.clear();
-      this._drawPeople(); this._drawWho();
+      this._drawPeople(); this._drawStage(); this._drawWho();
     } else if (field === "roomheight" || field === "proxyheight") {
       const plan = this._plan(this._floor), value = Number(e.target.value);
       if (!e.target.value || !e.target.checkValidity() && (e.target.validity.rangeUnderflow || e.target.validity.rangeOverflow)) {
@@ -1264,6 +1540,9 @@ label:focus-within:has(input[type=file]){outline:2px solid var(--go);outline-off
 .dist{position:absolute;transform:translate(-50%,13px);font-size:11px;font-weight:600;line-height:1.3;color:#1c1c1c;background:rgba(255,255,255,.92);border-radius:4px;padding:0 4px;white-space:nowrap}.dist.above{transform:translate(-50%,-28px)}.pmark.ghost{border-style:dotted;opacity:.75}
 @media(prefers-reduced-motion:reduce){.person,.ranges circle{transition:none}}
 
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:8px;overflow:hidden}.seg button{border:0;background:var(--card);padding:6px 16px}.seg button+button{border-left:1px solid var(--line)}.seg [aria-pressed=true]{background:color-mix(in srgb,var(--go) 18%,var(--card));font-weight:500}
+.stage{display:block;width:100%;height:clamp(340px,68vh,760px);background:#eef2f6;border-radius:8px;cursor:grab;touch-action:pan-y}.stage:active{cursor:grabbing}
+.stagebar{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:center;margin-bottom:12px}.stagebar .chips{margin:0}.zoom{display:flex;align-items:center;gap:4px;margin-left:auto}.stage+.hint{margin:10px 0 0}
 .bar{display:flex;flex-wrap:wrap;align-items:center;gap:6px 18px;min-height:32px;margin-bottom:12px}
 .switch{display:inline-flex;align-items:center;gap:10px;margin:0;color:var(--fg);font-size:15px;cursor:pointer}.switch input{position:absolute;opacity:0;width:1px;height:1px}
 .switch i{position:relative;width:38px;height:22px;border-radius:11px;background:var(--mut);transition:background .15s}.switch i::after{content:"";position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:left .15s}
