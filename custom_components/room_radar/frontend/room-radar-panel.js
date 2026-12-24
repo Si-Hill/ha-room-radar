@@ -224,12 +224,15 @@ function outline(mask, w, h, slack) {
   return pts.length >= 3 && pts.length <= 40 ? pts : null;
 }
 
+const WALL_M = 0.45; // gaps between rooms up to this wide are drawn as wall
+// What a room can be painted. Nothing is painted until somebody picks.
+const ROOM_COLOURS = [["#d9534f", "Red"], ["#f0883e", "Orange"], ["#e3b92c", "Yellow"], ["#4caf6d", "Green"], ["#26a69a", "Teal"], ["#3f8fd2", "Blue"], ["#8e6bbf", "Purple"], ["#d9679d", "Pink"], ["#8d6e63", "Brown"], ["#8a949e", "Grey"]];
 const LOOKS = { picture: "Your picture", light: "Light", dark: "Dark", blueprint: "Blueprint" };
-// In 3D: the floor, the wall faces, the wall edges and what is behind it all.
+// In 3D: the floor, the wall faces, the walls and their edges, what is behind it all, and how much of a room colour shows.
 const LOOK_3D = {
-  light: ["rgba(255,255,255,.85)", "rgba(40,40,40,.08)", "rgba(30,30,30,.75)", "#eef2f6"],
-  dark: ["rgba(46,52,61,.85)", "rgba(200,214,230,.07)", "rgba(190,204,220,.6)", "#111418"],
-  blueprint: ["rgba(28,82,148,.85)", "rgba(255,255,255,.07)", "rgba(214,232,255,.75)", "#0e2f57"],
+  light: ["rgba(255,255,255,.92)", "rgba(40,40,40,.08)", "rgba(40,40,40,.85)", "#eef2f6", 0.35],
+  dark: ["rgba(46,52,61,.92)", "rgba(200,214,230,.07)", "rgba(139,153,168,.85)", "#111418", 0.45],
+  blueprint: ["rgba(28,82,148,.92)", "rgba(255,255,255,.07)", "rgba(214,232,255,.85)", "#0e2f57", 0.45],
 };
 
 /* Icons drawn for Room Radar: 24 by 24, lines only. */
@@ -258,7 +261,7 @@ const icon = (name) => `<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><p
 
 const TABS = [["live", "Live", "live"], ["plans", "Floor plans", "plan"], ["proxies", "Proxies", "proxy"], ["calibrate", "Calibration", "tune"]];
 
-const FIRST_VIEW = { yaw: -0.5, pitch: 0.75, zoom: 1 }; // radians; a pitch of 0 looks from the side
+const FIRST_VIEW = { yaw: -0.5, pitch: 0.75, zoom: 1, dx: 0, dy: 0 }; // radians; a pitch of 0 looks from the side; dx and dy slide the view
 
 class RoomRadarPanel extends HTMLElement {
   constructor() {
@@ -473,14 +476,19 @@ class RoomRadarPanel extends HTMLElement {
     const look = editing ? "picture" : this._look();
     return `<div class="map${editing ? " editing" : ""} look-${look}" data-floor="${esc(floor)}" style="aspect-ratio:${plan.width}/${plan.height}">
       ${look === "picture" ? `<img alt="Floor plan" draggable="false" data-image="${esc(plan.image)}">` : ""}
-      <svg viewBox="0 0 ${plan.width} ${plan.height}" preserveAspectRatio="none">${editing ? "" : `${this._roomShapes(plan)}<g class="ranges"></g>`}</svg>
+      <svg viewBox="0 0 ${plan.width} ${plan.height}" preserveAspectRatio="none">${editing ? "" : `${look === "picture" ? "" : this._walls(plan)}${this._roomShapes(plan)}<g class="ranges"></g>`}</svg>
       <div class="over">${editing ? "" : this._roomLabels(plan) + this._proxyMarks(plan)}</div><div class="rangemarks"></div><div class="people"></div></div>`;
   }
 
   _look() { const look = this._config.layout.style; return look in LOOK_3D ? look : "picture"; }
   _roomName(room) { return (room.area_id && this._area(room.area_id)?.name) || room.name || "Room"; }
+  _wallWidth(plan) { return plan.metres_per_px ? WALL_M / plan.metres_per_px : plan.width * 0.015; } // picture pixels
   _roomShapes(plan, selected) {
-    return plan.rooms.map((r) => `<polygon class="room${r.id === selected ? " sel" : ""}" data-room="${esc(r.id)}" points="${r.points.map((p) => p.join(",")).join(" ")}"/>`).join("");
+    return plan.rooms.map((r) => `<polygon class="room${r.id === selected ? " sel" : ""}${r.colour ? " tinted" : ""}" ${r.colour ? `style="--c:${esc(r.colour)}" ` : ""}data-room="${esc(r.id)}" points="${r.points.map((p) => p.join(",")).join(" ")}"/>`).join("");
+  }
+  /* A thick line round every room, under all of them: what shows between two rooms, and round the outside, is wall. */
+  _walls(plan) {
+    return plan.rooms.map((r) => `<polygon class="wall" stroke-width="${this._wallWidth(plan).toFixed(1)}" points="${r.points.map((p) => p.join(",")).join(" ")}"/>`).join("");
   }
   _at(plan, x, y) { return `left:${((x / plan.width) * 100).toFixed(3)}%;top:${((y / plan.height) * 100).toFixed(3)}%`; }
   _roomLabels(plan) {
@@ -754,6 +762,7 @@ class RoomRadarPanel extends HTMLElement {
         ${naming ? `<form data-form="room"><label>Which room is this?<select name="area"><option value="">Not a Home Assistant area</option>${options(naming.area_id)}</select></label>
           <label class="own" ${naming.area_id ? "hidden" : ""}>Name<input name="name" maxlength="100" value="${esc(naming.area_id ? "" : naming.name)}"></label><button class="btn go">Save</button></form>` : ""}
         ${naming ? "" : `<button class="btn${this._tracing ? " go" : ""}" data-act="trace" aria-pressed="${this._tracing}">${this._tracing ? "Tracing: tap a room" : "Trace rooms from the picture"}</button><p class="hint">Tracing follows the dark walls round the spot you tap. Drag the corners afterwards to tidy it.</p>`}
+        ${this._paletteHtml(plan.rooms.find((r) => r.id === (name || this._selected)))}
         ${this._corner != null && plan.rooms.find((r) => r.id === this._selected)?.points.length > 3 ? `<div class="row"><button class="btn" data-act="delcorner">${icon("trash")}Remove the chosen corner</button></div>` : ""}
         ${this._draft?.points?.length ? `<div class="row">${this._draft.points.length > 2 ? `<button class="btn go" data-act="finish">Finish the room</button>` : ""}<button class="btn" data-act="cancel">Cancel</button></div>` : ""}
         ${plan.rooms.length ? `<ul class="list">${plan.rooms.map((r) => `<li class="${r.id === this._selected ? "sel" : ""}"><button class="grow" data-act="room" data-id="${esc(r.id)}">${esc(this._roomName(r))}${r.area_id ? "" : ` <small>not an area</small>`}</button><button class="ic" data-act="nameroom" data-id="${esc(r.id)}" aria-label="Rename ${esc(this._roomName(r))}">${icon("edit")}</button><button class="ic" data-act="delroom" data-id="${esc(r.id)}" aria-label="Delete ${esc(this._roomName(r))}">${icon("trash")}</button></li>`).join("")}</ul>
@@ -770,6 +779,22 @@ class RoomRadarPanel extends HTMLElement {
         ${rest.length ? "" : `<button class="btn go" data-act="tab" data-id="calibrate">Next: calibrate</button>`}`;
     }
     side.innerHTML = html + foot;
+  }
+
+  _paletteHtml(room) {
+    if (!room) return "";
+    const swatch = (value, label) => `<button type="button" class="swatch${value ? "" : " none"}" ${value ? `style="--c:${value}" ` : ""}data-act="colour" data-id="${esc(room.id)}" data-colour="${value}" aria-pressed="${(room.colour || "") === value}" aria-label="${label}" title="${label}"></button>`;
+    return `<div class="palette" role="group" aria-label="Colour of ${esc(this._roomName(room))}"><span>Colour of ${esc(this._roomName(room))}</span><div>${swatch("", "No colour")}${ROOM_COLOURS.map(([v, n]) => swatch(v, n)).join("")}<input type="color" data-field="roomcolour" data-id="${esc(room.id)}" value="${esc(room.colour || "#3f8fd2")}" aria-label="Any other colour" title="Any other colour"></div></div>`;
+  }
+
+  _paintRoom(id, colour) {
+    const room = this._plan(this._floor).rooms.find((r) => r.id === id);
+    if (!room) return;
+    if (colour) room.colour = colour; else delete room.colour;
+    this._savePlan(); this._drawEditor();
+    // Only the swatches are drawn again, so that a name being typed stays.
+    const palette = this._main.querySelector(".palette");
+    if (palette) palette.outerHTML = this._paletteHtml(room);
   }
 
   _point(e, snap = false) {
@@ -1008,6 +1033,11 @@ class RoomRadarPanel extends HTMLElement {
       across: Math.hypot(x[1] - x[0], y[1] - y[0]), top, still: matchMedia("(prefers-reduced-motion:reduce)").matches });
     stage.watch = new ResizeObserver(() => this._drawStage());
     stage.watch.observe(canvas);
+    canvas.addEventListener("wheel", (e) => {
+      e.preventDefault(); // the page stays where it is
+      const box = canvas.getBoundingClientRect(), notch = e.deltaY * (e.deltaMode === 1 ? 33 : 1);
+      this._zoomAt(Math.exp(-clamp(notch, -300, 300) * 0.0015), e.clientX - box.left - box.width / 2, e.clientY - box.top - box.height / 2);
+    }, { passive: false });
     for (const f of floors) this._inkFor(f).then(() => this._drawStage(), () => {}); // without its picture, a floor still has its rooms
   }
 
@@ -1042,7 +1072,15 @@ class RoomRadarPanel extends HTMLElement {
     const c = this._cam;
     c.yaw += yaw;
     c.pitch = clamp(c.pitch + pitch, 0.15, Math.PI / 2);
-    c.zoom = clamp(c.zoom * zoom, 0.4, 6);
+    this._zoomAt(zoom, 0, 0);
+  }
+
+  /* Zooms keeping the point at x, y (pixels from the middle of the view) where it is. */
+  _zoomAt(by, x, y) {
+    const c = this._cam, zoom = clamp(c.zoom * by, 0.4, 6), grown = zoom / c.zoom;
+    c.dx = x - (x - c.dx) * grown;
+    c.dy = y - (y - c.dy) * grown;
+    c.zoom = zoom;
     this._drawStage();
   }
 
@@ -1097,12 +1135,12 @@ class RoomRadarPanel extends HTMLElement {
     st.time = time;
     st.moving = false;
     st.hits = [];
-    const ctx = canvas.getContext("2d"), { yaw, pitch, zoom } = this._cam;
+    const ctx = canvas.getContext("2d"), { yaw, pitch, zoom, dx: slidX, dy: slidY } = this._cam;
     const [cos, sin, lie, stand] = [Math.cos(yaw), Math.sin(yaw), Math.sin(pitch), Math.cos(pitch)];
     const k = zoom * 0.94 * Math.min(w / st.across, h / (st.across * 0.72 + st.top * 0.72)); // pixels per metre
     const to = (x, y, z) => {
       const [dx, dy, dz] = [x - st.middle[0], y - st.middle[1], z - st.middle[2]];
-      return [w / 2 + (dx * cos - dy * sin) * k, h / 2 + (dx * sin + dy * cos) * lie * k - dz * stand * k];
+      return [w / 2 + slidX + (dx * cos - dy * sin) * k, h / 2 + slidY + (dx * sin + dy * cos) * lie * k - dz * stand * k];
     };
     const path = (points) => { ctx.beginPath(); points.forEach((p, i) => ctx[i ? "lineTo" : "moveTo"](...p)); ctx.closePath(); };
     const flat = (x, y, z, r) => { ctx.beginPath(); ctx.ellipse(...to(x, y, z), r * k, r * k * lie, 0, 0, 7); }; // a circle lying down
@@ -1124,13 +1162,21 @@ class RoomRadarPanel extends HTMLElement {
     for (const f of floors) {
       const { plan, s, z } = f, strong = seen(f), spot = (x, y, up = 0) => to(f.at[0] + x * s, f.at[1] + y * s, z + up);
       ctx.globalAlpha = strong ? 1 : 0.18;
-      for (const room of plan.rooms) {
-        const ground = room.points.map((p) => spot(...p));
-        path(ground);
-        if (look) { ctx.fillStyle = look[0]; ctx.fill(); continue; }
-        ctx.fillStyle = "rgba(255,255,255,.55)"; ctx.fill();
-        ctx.fillStyle = "rgba(47,127,214,.13)"; ctx.fill();
+      if (look) { // the walls, lying flat: the same thick line as on the 2D plans, skewed like the floor
+        const [ox, oy] = spot(0, 0), m = s * k * dpr;
+        ctx.setTransform(cos * m, sin * lie * m, -sin * m, cos * lie * m, ox * dpr, oy * dpr);
+        ctx.strokeStyle = look[2]; ctx.lineWidth = this._wallWidth(plan); ctx.lineJoin = "miter";
+        for (const room of plan.rooms) { path(room.points); ctx.stroke(); }
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       }
+      plan.rooms.forEach((room) => {
+        path(room.points.map((p) => spot(...p)));
+        ctx.fillStyle = look ? look[0] : "rgba(255,255,255,.55)"; ctx.fill();
+        if (room.colour) { // a wash of the room's colour over the floor
+          const alpha = ctx.globalAlpha;
+          ctx.globalAlpha = alpha * (look ? look[4] : 0.3); ctx.fillStyle = room.colour; ctx.fill(); ctx.globalAlpha = alpha;
+        } else if (!look) { ctx.fillStyle = "rgba(47,127,214,.13)"; ctx.fill(); }
+      });
       const ink = !look && this._ink[plan.image];
       if (ink && strong) {
         const [ox, oy] = spot(0, 0), mx = (s * k * plan.width) / ink.width, my = (s * k * plan.height) / ink.height;
@@ -1702,6 +1748,7 @@ class RoomRadarPanel extends HTMLElement {
       case "mode": this._mode = id; this._corner = null; this._tracing = false; this._draft = null; this._selected = null; this._placing = null; this._renderEditor(); break;
       case "cancel": this._draft = null; this._drawEditor(); this._drawSide(); break;
       case "finish": this._addRoom(this._draft.points); break;
+      case "colour": this._paintRoom(id, el.dataset.colour); break;
       case "trace": this._tracing = !this._tracing; this._draft = null; this._selected = null; this._corner = null; this._drawEditor(); this._drawSide(); break;
       case "delcorner": {
         const points = plan.rooms.find((r) => r.id === this._selected)?.points;
@@ -1824,7 +1871,9 @@ class RoomRadarPanel extends HTMLElement {
 
   _change(e) {
     const { field, id } = e.target.dataset || {};
-    if (field === "look") {
+    if (field === "roomcolour") {
+      this._paintRoom(id, e.target.value);
+    } else if (field === "look") {
       const before = this._config.layout.style;
       this._config.layout.style = e.target.value;
       this._render();
@@ -1984,9 +2033,16 @@ label:focus-within:has(input[type=file]){outline:2px solid var(--go);outline-off
 .handle.mid{width:18px;height:18px;border-width:2px;cursor:copy;pointer-events:auto;touch-action:none}.handle.mid::before{content:"+";position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:700;line-height:1;color:#2f7fd6}.handle.mid::after{content:"";position:absolute;inset:-8px}.handle.drag{z-index:1}.handle.picked{background:#d32f2f;border-color:#fff}
 .look{display:inline-flex;align-items:center;gap:8px;margin:0}.look select{width:auto}
 .map.look-light{background:#fff}.map.look-dark{background:#111418}.map.look-blueprint{background:#0e2f57}
-.map.look-light .room{fill:#f6f4ef;fill-opacity:1;stroke:#222;stroke-opacity:1;stroke-width:4;stroke-linejoin:round}
-.map.look-dark .room{fill:#2e343d;fill-opacity:1;stroke:#aab8c8;stroke-opacity:1;stroke-width:4;stroke-linejoin:round}
-.map.look-blueprint .room{fill:#1c5294;fill-opacity:1;stroke:#d6e8ff;stroke-opacity:1;stroke-width:3;stroke-linejoin:round}
+.room.tinted{fill:var(--c);fill-opacity:.3;stroke:var(--c)}.editing .room.tinted{fill-opacity:.32}.editing .room.tinted.sel{fill-opacity:.5}
+.palette{margin:12px 0}.palette>span{display:block;margin-bottom:6px}.palette>div{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+.swatch{width:30px;height:30px;padding:0;border-radius:50%;border:2px solid var(--line);background:var(--c,transparent);cursor:pointer}.swatch[aria-pressed=true]{outline:3px solid var(--go);outline-offset:1px}.swatch.none{background:linear-gradient(to top right,transparent 46%,#c62f2f 47% 53%,transparent 54%)}
+.palette input[type=color]{width:38px;height:32px;padding:0;border:0;background:none;cursor:pointer}
+.wall{stroke-linejoin:miter;stroke-miterlimit:3}
+.map.look-light .wall{fill:#2b2b2b;stroke:#2b2b2b}.map.look-dark .wall{fill:#8b99a8;stroke:#8b99a8}.map.look-blueprint .wall{fill:#d6e8ff;stroke:#d6e8ff}
+.map.look-light .room,.map.look-dark .room,.map.look-blueprint .room{fill-opacity:1;stroke-opacity:1;stroke-width:2;stroke-linejoin:miter}.map.look-light .room,.map.look-light .room.tinted{stroke:#2b2b2b}.map.look-dark .room,.map.look-dark .room.tinted{stroke:#8b99a8}.map.look-blueprint .room,.map.look-blueprint .room.tinted{stroke:#d6e8ff}
+.map.look-light .room{fill:#f6f4ef}.map.look-light .room.tinted{fill:color-mix(in srgb,var(--c) 35%,#f6f4ef)}
+.map.look-dark .room{fill:#2e343d}.map.look-dark .room.tinted{fill:color-mix(in srgb,var(--c) 45%,#2e343d)}
+.map.look-blueprint .room{fill:#1c5294}.map.look-blueprint .room.tinted{fill:color-mix(in srgb,var(--c) 45%,#1c5294)}
 .map.look-dark .rlabel,.map.look-blueprint .rlabel{color:#eef3f8;background:rgba(0,0,0,.35)}
 .layer.map{position:absolute;border-radius:0;pointer-events:none}.layer.upper{opacity:var(--see);mix-blend-mode:multiply;background:none}.layer.upper .room{fill:#d9622b;stroke:#d9622b;stroke-opacity:1;fill-opacity:.12}label input[type=range]{padding:0;border:0;accent-color:var(--go)}
 

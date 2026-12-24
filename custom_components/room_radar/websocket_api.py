@@ -41,6 +41,7 @@ _ROOM = vol.Schema(
         vol.Required("name"): vol.All(str, vol.Length(max=100)),
         vol.Optional("area_id", default=None): vol.Any(None, str),
         vol.Required("points"): vol.All([vol.All([_COORD], vol.Length(min=2, max=2))], vol.Length(min=3, max=100)),
+        vol.Optional("colour"): vol.All(str, vol.Match(r"^#[0-9a-fA-F]{6}$")),
     }
 )
 _PLAN = vol.Schema(
@@ -195,7 +196,10 @@ async def ws_save_order(hass, connection, msg, radar: RoomRadar) -> None:
 
 
 @websocket_api.websocket_command(
-    {vol.Required("type"): "room_radar/save_style", vol.Required("style"): vol.In(["picture", "light", "dark", "blueprint"])}
+    {
+        vol.Required("type"): "room_radar/save_style",
+        vol.Required("style"): vol.In(["picture", "light", "dark", "blueprint"]),
+    }
 )
 @websocket_api.require_admin
 @websocket_api.async_response

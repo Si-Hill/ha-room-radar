@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
+import voluptuous as vol
 from homeassistant import config_entries
 from homeassistant.components.http import KEY_HASS, KEY_HASS_USER
 from homeassistant.core import HomeAssistant
@@ -307,6 +308,20 @@ async def test_only_administrators_change_things(hass: HomeAssistant, radar) -> 
         with pytest.raises(Unauthorized):
             await call(hass, command, admin=False, **fields)
     assert (await call(hass, ws.ws_config, admin=False)).error is None
+
+
+async def test_a_room_keeps_the_colour_picked_for_it(hass: HomeAssistant, radar, home) -> None:
+    _downstairs(radar, home)
+    room = {"id": "r", "name": "Snug", "points": [[0, 0], [10, 0], [10, 10]]}
+
+    async def save(**extra):
+        plan = {"metres_per_px": 0.01, "rooms": [{**room, **extra}], "proxies": {}}
+        return await call(hass, ws.ws_save_plan, floor_id="down", plan=plan)
+
+    assert (await save(colour="#4caf6d")).result["down"]["rooms"][0]["colour"] == "#4caf6d"
+    with pytest.raises(vol.Invalid):
+        await save(colour="url(x)")
+    assert "colour" not in (await save()).result["down"]["rooms"][0]
 
 
 async def test_a_proxy_is_only_on_one_plan(hass: HomeAssistant, radar, home) -> None:
