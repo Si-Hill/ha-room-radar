@@ -899,7 +899,7 @@ class RoomRadarPanel extends HTMLElement {
       }
       for (const p of this._visible()) {
         if (!p.area_id || p.position?.floor_id !== f.id || !(strong || p === ranged)) continue;
-        const [x, y, up] = this._glide(st, `p${p.id}`, [f.at[0] + p.position.x * s, f.at[1] + p.position.y * s, z + PHONE_HEIGHT], share);
+        const [x, y, up] = this._glide(st, `p${p.id}`, [f.at[0] + p.position.x * s, f.at[1] + p.position.y * s, z + (p.z ?? PHONE_HEIGHT)], share);
         people.push({ p, x, y, up, floor: z });
       }
     }
@@ -1523,7 +1523,7 @@ class RoomRadarPanel extends HTMLElement {
       if (this._wizard === w) await this._proposeDevice();
     } else if (form.dataset.form === "person") {
       try {
-        await this._ws("save_person", { person: form.dataset.id, name: values.name, hidden: !!values.hidden });
+        await this._ws("save_person", { person: form.dataset.id, name: values.name, hidden: !!values.hidden, z: Number(values.z) });
         this._dialog.close();
         this._poll();
       } catch (err) { this._toast(err?.message || "That could not be saved.", true); }
@@ -1545,6 +1545,8 @@ class RoomRadarPanel extends HTMLElement {
     if (!p) return;
     this._dialog.innerHTML = `<form data-form="person" data-id="${esc(id)}"><h2>${esc(p.bermuda_name)}</h2>
       <label>Name in Room Radar<input name="name" maxlength="60" value="${esc(p.name === p.bermuda_name ? "" : p.name)}" placeholder="${esc(p.bermuda_name)}"></label>
+      <label>Height off the floor in metres<input name="z" type="number" inputmode="decimal" step="any" min="0" max="3" value="${p.z ?? PHONE_HEIGHT}" required></label>
+      <p class="hint">Where it usually is: about 1 m in a pocket, 0.7 m on a desk.</p>
       <label class="tick"><input type="checkbox" name="hidden" ${p.hidden ? "checked" : ""}>Hide from the plan and the list</label>
       <div class="row"><button class="btn go">Save</button><button type="button" class="btn" data-act="close">Cancel</button></div></form>`;
     this._dialog.showModal();

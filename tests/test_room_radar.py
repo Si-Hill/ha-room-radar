@@ -254,7 +254,11 @@ async def test_names(hass: HomeAssistant, radar, bermuda, home) -> None:
     bermuda.dump[PHONE] = phone(home["Hall"], [])
     await call(hass, ws.ws_save_person, person=radar.key(PHONE), name=" Alex ", hidden=True)
     [person] = (await call(hass, ws.ws_live)).result["people"]
-    assert person["name"] == "Alex" and person["hidden"]
+    assert person["name"] == "Alex" and person["hidden"] and person["z"] == 1.0
+    await call(hass, ws.ws_save_person, person=radar.key(PHONE), name="", hidden=False, z=0.4)
+    await call(hass, ws.ws_save_person, person=radar.key(PHONE), name="Al", hidden=False)
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    assert person["z"] == 0.4  # not lost when only the name changes
 
 
 async def test_floors_come_lowest_first(hass: HomeAssistant, radar) -> None:
