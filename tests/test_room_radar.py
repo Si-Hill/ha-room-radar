@@ -200,6 +200,23 @@ async def test_a_room_without_a_proxy_can_be_worked_out(hass: HomeAssistant, rad
     assert (await live([advert(HALL, 0.8), *heard[1:]]))["guess"] is None  # by a proxy: Bermuda's room stands
 
 
+async def test_a_room_without_a_proxy_under_another_floors_proxy(hass: HomeAssistant, radar, bermuda, home) -> None:
+    radar.data["layout"]["align"] = {"down": [0, 0], "up": [0, 0]}
+    down = _downstairs(radar, home)
+    down["rooms"].append({"id": "r9", "name": "Box room", "area_id": None, "points": [[150, 100], [350, 100], [350, 300], [150, 300]]})
+    _plan(radar, "up", proxies={radar.key(ATTIC): {"x": 250, "y": 200}})
+    spots = {HALL: (0, 0, 1), STUDY: (6, 0, 1), DEN: (0, 5, 1), ATTIC: (2.5, 2, 3.8)}
+    heard = sorted(
+        (advert(a, ((x - 2.5) ** 2 + (y - 2) ** 2 + (z - 1) ** 2) ** 0.5) for a, (x, y, z) in spots.items()),
+        key=lambda a: a["rssi_distance"],
+    )
+    # The nearest proxy is upstairs, so Bermuda says upstairs.
+    bermuda.dump[PHONE] = phone(home["Den"], heard)
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    assert person["guess"] == {"area_id": None, "name": "Box room"}
+    assert person["position"]["floor_id"] == "down"
+
+
 async def test_old_readings_and_no_scale(hass: HomeAssistant, radar, bermuda, home) -> None:
     _downstairs(radar, home, metres_per_px=None)
     bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 1), advert(STUDY, 0.4, age=300)])

@@ -140,6 +140,12 @@ def _downhill(anchors: Sequence[Anchor], x: float, y: float) -> Point:
     return x, y
 
 
+def fit_error(anchors: Sequence[Anchor], point: Point) -> float:
+    """How badly a spot fits, with every proxy trusted alike, so that two floors can be compared."""
+    alike = [a._replace(trust=1.0) for a in anchors]
+    return _misfit(alike, *point) / sum(1 / max(a.distance, MIN_DISTANCE) ** 2 for a in alike)
+
+
 def locate(anchors: Sequence[Anchor]) -> Point:
     """Where on the floor somebody is, from the distance to each proxy.
 

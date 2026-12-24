@@ -46,7 +46,7 @@ from .const import (
     STORAGE_VERSION,
     WARN_AFTER_SECONDS,
 )
-from .positions import Anchor, depth_inside, height_above, keep_in_room, locate, polygon_centre, weighted_centre
+from .positions import Anchor, depth_inside, fit_error, height_above, keep_in_room, locate, polygon_centre, weighted_centre
 
 
 def image_dir(hass: HomeAssistant) -> Path:
@@ -335,15 +335,41 @@ class RoomRadar:
         return point
 
     def _guess(
-        self, person: str, floor: str, plan: dict[str, Any], spot: tuple[float, float], nearest: float, proxies: int
-    ) -> dict[str, Any] | None:
-        """The room without a proxy that the spot is clearly in, if there is one. Bermuda can't choose such a room."""
+        self, person: str, floor: str, fresh: list[bermuda.Reading]
+    ) -> tuple[str, dict[str, Any], list[tuple[str, bool, Anchor]], tuple[float, float], float] | None:
+        """The room without a proxy that the spot is clearly in, if there is one. Bermuda can't choose such a room.
+
+        Nor can it be trusted for the floor then: with no proxy in the room, the nearest one may well be on the other
+        side of the ceiling. So every lined-up floor is tried, and the one whose best spot fits the distances wins.
+        Returns the floor, the room, the proxies used, the spot in the plan's pixels and the height.
+        """
         before = self._guesses.pop(person, None)
-        if proxies < GUESS_PROXIES or nearest < GUESS_NOT_NEARER:
+        if len(fresh) < GUESS_PROXIES or (fresh[0].distance or 0.0) < GUESS_NOT_NEARER:
             return None
-        # Averaged apart from the dot, which starts afresh whenever Bermuda changes its mind between two rooms.
-        spot = self._steady(f"{person} guess", (floor, None), spot)
+        floors = {}
+        for other, plan in self.data["plans"].items():
+            if not plan.get("metres_per_px") or (other != floor and other not in self.data["layout"]["align"]):
+                continue
+            found = self._anchors(other, fresh)
+            if len(found) < GUESS_PROXIES:
+                continue
+            ceiling = plan.get("room_height", DEFAULT_ROOM_HEIGHT)
+            up = height_above([x for _, _, x in found], -PHONE_HEIGHT, ceiling - PHONE_HEIGHT) or 0.0
+            found = [(p, same, x._replace(rise=x.rise - up)) for p, same, x in found]
+            anchors = [x for _, _, x in found]
+            spot = locate(anchors)
+            floors[other] = (fit_error(anchors, spot), spot, found, PHONE_HEIGHT + up)
+        if not floors:
+            return None
+        # One reading can favour the wrong floor, so the choice is made from an average.
+        names = sorted(floors)
+        errors = self._steady(f"{person} fit", (",".join(names), None), tuple(floors[n][0] for n in names))
+        best = names[errors.index(min(errors))]
+        _, spot, found, height = floors[best]
+        plan = self.data["plans"][best]
         scale = plan["metres_per_px"]
+        # Averaged apart from the dot, which starts afresh whenever Bermuda changes its mind between two rooms.
+        spot = self._steady(f"{person} guess", (best, None), (spot[0] / scale, spot[1] / scale))
         taken = {p["area_id"] for p in self.data["proxies"].values() if p.get("area_id")}
         for room in plan["rooms"]:
             points = room["points"]
@@ -351,10 +377,10 @@ class RoomRadar:
                 depth_inside((p["x"], p["y"]), points) >= 0 for p in plan["proxies"].values()
             ):
                 continue
-            needed = -GUESS_MARGIN if before == (floor, room["id"]) else GUESS_MARGIN
+            needed = -GUESS_MARGIN if before == (best, room["id"]) else GUESS_MARGIN
             if depth_inside(spot, points) * scale >= needed:
-                self._guesses[person] = (floor, room["id"])
-                return room
+                self._guesses[person] = (best, room["id"])
+                return best, room, found, spot, height
         return None
 
     def _position(self, tracked: bermuda.Tracked, fresh: list[bermuda.Reading]) -> dict[str, Any]:
@@ -382,7 +408,6 @@ class RoomRadar:
             found = [(p, same, a._replace(rise=a.rise - (height - PHONE_HEIGHT))) for p, same, a in found]
             x, y = locate([anchor for _, _, anchor in found])
             point = (x / scale, y / scale)
-            guess = self._guess(key, floor, plan, point, fresh[0].distance or 0.0, len(found))
         elif not scale:
             near = [
                 Anchor(spot["x"], spot["y"], r.distance or 0.0)
@@ -392,6 +417,10 @@ class RoomRadar:
             point = weighted_centre(near) if near else None
         if point is not None:
             point = self._steady(self.key(tracked.address), (floor, tracked.area_id), point)
+        if guessed := self._guess(self.key(tracked.address), floor, fresh):
+            floor, guess, found, point, height = guessed
+            plan = self.data["plans"][floor]
+            scale = plan["metres_per_px"]
         rooms = [r["points"] for r in plan["rooms"] if tracked.area_id and r.get("area_id") == tracked.area_id]
         if guess:
             rooms = [guess["points"]]
