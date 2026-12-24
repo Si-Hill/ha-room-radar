@@ -120,6 +120,34 @@ async def test_person_is_placed_from_distances(hass: HomeAssistant, radar, bermu
     assert PHONE not in str(live) and HALL not in str(live)  # addresses stay in the backend
 
 
+async def test_lined_up_floors_help_each_other(hass: HomeAssistant, radar, bermuda, home) -> None:
+    """The attic's picture starts 2 m right of and 1 m above the one downstairs, at another scale."""
+    down = _downstairs(radar, home)
+    attic = {radar.key(ATTIC): {"x": 50, "y": 150, "z": 0.7}}
+    _plan(radar, "up", metres_per_px=0.02, proxies=attic)
+    # The phone is at (2, 1) and 1 m up. The attic proxy is at (3, 2) and 2.5 + 0.3 + 0.7 m up.
+    bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 2.236), advert(STUDY, 4.123), advert(ATTIC, 2.872)])
+    [before] = (await call(hass, ws.ws_live)).result["people"]
+    assert not before["position"]["exact"] and len(before["ranges"]) == 2
+    saved = await call(hass, ws.ws_save_alignment, stack=["down", "up"], align={"down": [0, 0], "up": [2, -1]})
+    assert saved.error is None
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    assert person["position"]["exact"]
+    assert (person["position"]["x"], person["position"]["y"]) == (pytest.approx(200, abs=15), pytest.approx(100, abs=25))
+    [above] = [r for r in person["ranges"] if not r["same_floor"]]
+    assert (above["x"], above["y"]) == (300, 200)
+    assert above["radius"] == pytest.approx(141, abs=2)  # along the floor, not through the ceiling
+    # A higher ceiling downstairs moves the attic proxy further up.
+    down["room_height"] = 2.8
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    assert [r for r in person["ranges"] if not r["same_floor"]][0]["radius"] < 90
+    # A new scale means lining up again.
+    await call(hass, ws.ws_save_plan, floor_id="up", plan={"metres_per_px": 0.03, "rooms": [], "proxies": attic})
+    assert list(radar.data["layout"]["align"]) == ["down"]
+    [person] = (await call(hass, ws.ws_live)).result["people"]
+    assert len(person["ranges"]) == 2
+
+
 async def test_position_stays_in_the_room_bermuda_chose(hass: HomeAssistant, radar, bermuda, home) -> None:
     _downstairs(radar, home)
     bermuda.dump[PHONE] = phone(home["Study"], [advert(HALL, 2.236), advert(STUDY, 4.123), advert(DEN, 4.472)])
@@ -171,6 +199,8 @@ async def test_only_administrators_change_things(hass: HomeAssistant, radar) -> 
     for command, fields in (
         (ws.ws_save_plan, {"floor_id": "down", "plan": {"metres_per_px": None, "rooms": [], "proxies": {}}}),
         (ws.ws_delete_plan, {"floor_id": "down"}),
+        (ws.ws_save_alignment, {"stack": [], "align": {}}),
+        (ws.ws_save_order, {"order": []}),
         (ws.ws_save_person, {"person": "x", "name": "", "hidden": False}),
         (ws.ws_forget_proxy, {"proxy": "x"}),
         (ws.ws_sample, {"person": "x", "proxy": "x"}),
@@ -207,6 +237,17 @@ async def test_floors_come_lowest_first(hass: HomeAssistant, radar) -> None:
     config = (await call(hass, ws.ws_config)).result
     assert [f["name"] for f in config["floors"]] == ["Down", "Up"]
     assert config["bermuda"] == "ok"
+
+
+async def test_floor_order_and_alignment_are_kept(hass: HomeAssistant, radar, home) -> None:
+    _plan(radar, "up")
+    assert (await call(hass, ws.ws_save_alignment, stack=["up", "down"], align={"down": [0, 0]})).error  # no plan
+    assert (await call(hass, ws.ws_save_alignment, stack=["up", "down"], align={"up": [0, 0]})).error is None
+    await call(hass, ws.ws_save_order, order=["down", "up"])
+    assert await hass.config_entries.async_reload(hass.config_entries.async_entries(DOMAIN)[0].entry_id)
+    config = (await call(hass, ws.ws_config)).result
+    assert [f["name"] for f in config["floors"]] == ["Up", "Down"]
+    assert config["layout"] == {"stack": ["up", "down"], "align": {"up": [0, 0]}, "order": ["down", "up"]}
 
 
 def test_picture_types() -> None:
@@ -350,9 +391,10 @@ async def test_upload(hass: HomeAssistant, radar, tmp_path) -> None:
 
 
 async def test_replacing_the_picture_keeps_the_plan(hass: HomeAssistant, radar, home, tmp_path) -> None:
-    _downstairs(radar, home)
+    _downstairs(radar, home, room_height=2.7)["proxies"][radar.key(STUDY)]["z"] = 1.8
     await PlanImageView().post(Request(hass, PNG, width="2000", height="2000"), "down")
     plan = radar.data["plans"]["down"]
     assert plan["metres_per_px"] == 0.005
-    assert plan["proxies"][radar.key(STUDY)] == {"x": 1200, "y": 0}
+    assert plan["proxies"][radar.key(STUDY)] == {"x": 1200, "y": 0, "z": 1.8}
+    assert plan["room_height"] == 2.7
     assert plan["rooms"][0]["points"][2] == [600, 1000]

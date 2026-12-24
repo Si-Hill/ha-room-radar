@@ -45,9 +45,16 @@ _PLAN = vol.Schema(
     {
         vol.Required("metres_per_px"): vol.Any(None, _between(1e-6, 100)),
         vol.Required("rooms"): vol.All([_ROOM], vol.Length(max=200)),
-        vol.Required("proxies"): {str: vol.Schema({vol.Required("x"): _COORD, vol.Required("y"): _COORD})},
+        vol.Optional("room_height"): _between(1.5, 10),
+        vol.Required("proxies"): {
+            str: vol.Schema(
+                {vol.Required("x"): _COORD, vol.Required("y"): _COORD, vol.Optional("z"): _between(0, 10)}
+            )
+        },
     }
 )
+_FLOORS = vol.All([str], vol.Length(max=50), vol.Unique())
+_SHIFT = vol.All([_between(-1000, 1000)], vol.Length(min=2, max=2))
 _RSSI = _between(-127, 20)
 _OFFSETS = {str: _between(-127, 127)}
 
@@ -79,6 +86,8 @@ def async_register(hass: HomeAssistant) -> None:
         ws_live,
         ws_save_plan,
         ws_delete_plan,
+        ws_save_alignment,
+        ws_save_order,
         ws_save_person,
         ws_forget_proxy,
         ws_sample,
@@ -118,7 +127,11 @@ async def ws_save_plan(hass, connection, msg, radar: RoomRadar) -> dict[str, Any
     plan = radar.data["plans"].get(msg["floor_id"])
     if plan is None:
         raise vol.Invalid("There is no plan for this floor")
+    old_scale = plan["metres_per_px"]
     plan.update(msg["plan"])
+    if old_scale != plan["metres_per_px"]:
+        # The picture now covers another part of the house, so it no longer lines up with the other floors.
+        radar.data["layout"]["align"].pop(msg["floor_id"], None)
     # A proxy is in one place.
     for floor_id, other in radar.data["plans"].items():
         if floor_id != msg["floor_id"]:
@@ -137,10 +150,39 @@ async def ws_delete_plan(hass, connection, msg, radar: RoomRadar) -> dict[str, A
     plan = radar.data["plans"].pop(msg["floor_id"], None)
     if plan is None:
         raise vol.Invalid("There is no plan for this floor")
+    radar.data["layout"]["align"].pop(msg["floor_id"], None)
     await radar.async_save()
     path = image_dir(hass) / plan["image"]
     await hass.async_add_executor_job(lambda: path.unlink(missing_ok=True))
     return radar.data["plans"]
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "room_radar/save_alignment",
+        vol.Required("stack"): _FLOORS,
+        vol.Required("align"): {str: _SHIFT},
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_radar
+async def ws_save_alignment(hass, connection, msg, radar: RoomRadar) -> None:
+    """Save which floor is above which, and how their pictures line up."""
+    if any(not radar.data["plans"].get(floor, {}).get("metres_per_px") for floor in msg["align"]):
+        raise vol.Invalid("A floor needs a plan with a scale before it can be lined up")
+    radar.data["layout"].update(stack=msg["stack"], align=msg["align"])
+    await radar.async_save()
+
+
+@websocket_api.websocket_command({vol.Required("type"): "room_radar/save_order", vol.Required("order"): _FLOORS})
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_radar
+async def ws_save_order(hass, connection, msg, radar: RoomRadar) -> None:
+    """Save the order the Live page shows the floors in."""
+    radar.data["layout"]["order"] = msg["order"]
+    await radar.async_save()
 
 
 @websocket_api.websocket_command(

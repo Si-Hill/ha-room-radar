@@ -5,7 +5,7 @@ from math import dist, log10
 import pytest
 
 from custom_components.room_radar.calibration import propose
-from custom_components.room_radar.positions import in_polygon, keep_in_room, locate, polygon_centre
+from custom_components.room_radar.positions import Anchor, in_polygon, keep_in_room, locate, polygon_centre
 
 SQUARE = [(0, 0), (4, 0), (4, 4), (0, 4)]
 L_SHAPE = [(0, 0), (6, 0), (6, 1), (1, 1), (1, 6), (0, 6)]
@@ -14,20 +14,31 @@ L_SHAPE = [(0, 0), (6, 0), (6, 1), (1, 1), (1, 6), (0, 6)]
 @pytest.mark.parametrize("person", [(1, 1), (3, 2), (5, 4), (0.5, 4.5)])
 def test_locate_finds_the_point_that_fits(person) -> None:
     proxies = [(0, 0), (6, 0), (0, 5), (6, 5)]
-    x, y = locate([(px, py, dist(person, (px, py))) for px, py in proxies])
+    x, y = locate([Anchor(px, py, dist(person, (px, py))) for px, py in proxies])
     assert dist((x, y), person) < 0.15
 
 
 def test_locate_copes_with_a_line_of_proxies_and_with_nonsense() -> None:
-    x, y = locate([(0, 0, 2), (2, 0, 1), (4, 0, 3)])
+    x, y = locate([Anchor(0, 0, 2), Anchor(2, 0, 1), Anchor(4, 0, 3)])
     assert -2 <= x <= 6 and abs(y) <= 2
-    x, y = locate([(0, 0, 30), (1, 0, 40), (0, 1, 50)])
+    x, y = locate([Anchor(0, 0, 30), Anchor(1, 0, 40), Anchor(0, 1, 50)])
     assert abs(x) <= 31 and abs(y) <= 31
 
 
 def test_two_proxies_give_a_point_between_them_nearer_the_near_one() -> None:
-    x, y = locate([(0, 0, 1), (4, 0, 3)])
+    x, y = locate([Anchor(0, 0, 1), Anchor(4, 0, 3)])
     assert 0 < x < 2 and y == 0
+
+
+def test_locate_allows_for_height() -> None:
+    person = (2.0, 1.5)
+    proxies = [(2, 1.5, 2.8), (6, 0, -0.5), (0, 5, 1.2), (6, 5, 2.8)]
+    x, y = locate([Anchor(px, py, dist((*person, 0), (px, py, up)), up) for px, py, up in proxies])
+    assert dist((x, y), person) < 0.15
+    # Every proxy right overhead says nothing about the direction, and must not throw the answer far away.
+    x, y = locate([Anchor(1, 1, 2, 3), Anchor(1, 1, 2.5, 3), Anchor(1, 1, 1, 3)])
+    assert dist((x, y), (1, 1)) < 1.5
+    assert Anchor(0, 0, 5, 3).reach == 4 and Anchor(0, 0, 1, 3).reach == 0
 
 
 def test_rooms() -> None:

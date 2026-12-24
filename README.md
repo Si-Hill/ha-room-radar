@@ -6,8 +6,8 @@ Room Radar adds a page to the Home Assistant sidebar that shows who is in which 
 
 | Page | What it does |
 | --- | --- |
-| **Live** | A floor plan for each floor with everyone on it, and a list of who is where, with the distance to each proxy. |
-| **Floor plans** | Upload a picture of a floor, tap two points to set its scale, drag to mark the rooms, and place your proxies. |
+| **Live** | A floor plan for each floor with everyone on it, and a list of who is where, with the distance to each proxy. Drag the floors into the order you like. **Show distances** draws a dashed circle around each proxy for the person you click. |
+| **Floor plans** | Upload a picture of a floor, tap two points to set its scale, drag to mark the rooms, and place your proxies. Set how high the rooms and proxies are, and use **Align plans** to line the floors up. |
 | **Proxies** | Whether each proxy is online, its Wi-Fi signal and how long it has been running. Home Assistant shows a repair if one stays offline for five minutes. |
 | **Calibration** | A wizard that measures each proxy with your phone, shows the old and new values, and saves them to Bermuda. One button goes back. |
 
@@ -29,8 +29,8 @@ Then open **Room Radar** in the sidebar. The Live page lists what is left to set
 
 ## Good to know
 
-- **The room always comes from Bermuda**, so Room Radar never disagrees with Bermuda's own sensors. The spot inside the room is an estimate from the distances. It needs a scale and at least three proxies on that floor. Otherwise people are shown in their room, near the closest proxy, with a ring around them.
-- **Proxies on another floor are left out** when working out the spot, because their distance goes through the ceiling.
+- **The room always comes from Bermuda**, so Room Radar never disagrees with Bermuda's own sensors. The spot inside the room is an estimate from the distances. It needs a scale and at least three proxies on that floor, or on any floor once the plans are aligned. Otherwise people are shown in their room, near the closest proxy, with a ring around them.
+- **Aligning the plans makes the spot better, not the choice of room.** Proxies on other floors then help to work out the spot, with the height difference taken off. They count for half, because the ceiling weakens their signal. Until the plans are aligned, only proxies on the same floor count. Heights assume that a phone is 1 m above the floor and that there is 30 cm between a ceiling and the floor above.
 - **Calibration is measured with one phone.** Another model can be a few decibels stronger or weaker. Bermuda has a reference power setting on each phone's device for that.
 - **Calibration changes only three of Bermuda's settings**: the reference power, the attenuation and the offset of each proxy. The reference power changes only if you measure every proxy. Bermuda has no official way for another integration to save these, so Room Radar updates Bermuda's options through Home Assistant, as Bermuda's own settings page does. A future version of Bermuda could change that.
 - **Who can see it:** any signed-in user can see the Live and Proxies pages. Only administrators can change anything. The integration's options can limit the whole page to administrators.

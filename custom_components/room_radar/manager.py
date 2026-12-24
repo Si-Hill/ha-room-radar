@@ -26,17 +26,22 @@ from . import bermuda
 from .const import (
     BERMUDA_DOMAIN,
     CHECK_INTERVAL_SECONDS,
+    DEFAULT_PROXY_HEIGHT,
+    DEFAULT_ROOM_HEIGHT,
     DOMAIN,
+    FLOOR_THICKNESS,
     FRESH_SECONDS,
     IMAGE_DIR,
     NO_FLOOR,
     OFFLINE_SECONDS,
+    OTHER_FLOOR_TRUST,
+    PHONE_HEIGHT,
     SNAPSHOT_SECONDS,
     STORAGE_KEY,
     STORAGE_VERSION,
     WARN_AFTER_SECONDS,
 )
-from .positions import keep_in_room, locate, polygon_centre, weighted_centre
+from .positions import Anchor, keep_in_room, locate, polygon_centre, weighted_centre
 
 
 def image_dir(hass: HomeAssistant) -> Path:
@@ -71,6 +76,9 @@ class RoomRadar:
         self.data = {
             "salt": stored.get("salt") or token_hex(16),
             "plans": stored.get("plans", {}),
+            # stack: floors from the lowest up. align: where each picture's top left corner is in the house, in metres.
+            # order: how the Live page shows the floors, which need not be how they are stacked.
+            "layout": {"stack": [], "align": {}, "order": [], **stored.get("layout", {})},
             "people": stored.get("people", {}),
             "proxies": stored.get("proxies", {}),
             "previous_calibration": stored.get("previous_calibration"),
@@ -171,17 +179,38 @@ class RoomRadar:
             return None
         return area.floor_id or NO_FLOOR
 
+    def floors(self) -> list[dict[str, Any]]:
+        """The home's floors from the lowest up: in the order set in Room Radar, else by Home Assistant's level."""
+        stack = self.data["layout"]["stack"]
+        floors = [
+            {"id": f.floor_id, "name": f.name, "level": f.level}
+            for f in fr.async_get(self.hass).async_list_floors()
+        ]
+        floors.sort(
+            key=lambda f: (
+                stack.index(f["id"]) if f["id"] in stack else len(stack),
+                f["level"] if f["level"] is not None else 0,
+                f["name"],
+            )
+        )
+        return floors
+
+    def _elevations(self) -> dict[str, float]:
+        """How high each floor is above the lowest one."""
+        elevations, height = {}, 0.0
+        for floor in self.floors():
+            elevations[floor["id"]] = height
+            plan = self.data["plans"].get(floor["id"], {})
+            height += plan.get("room_height", DEFAULT_ROOM_HEIGHT) + FLOOR_THICKNESS
+        return elevations
+
     def describe(self) -> dict[str, Any]:
         """The setup: floors, areas, plans and names."""
         areas = [
             {"id": a.id, "name": a.name, "floor_id": a.floor_id or NO_FLOOR}
             for a in ar.async_get(self.hass).async_list_areas()
         ]
-        floors = [
-            {"id": f.floor_id, "name": f.name, "level": f.level}
-            for f in fr.async_get(self.hass).async_list_floors()
-        ]
-        floors.sort(key=lambda f: (f["level"] if f["level"] is not None else 0, f["name"]))
+        floors = self.floors()
         known_areas = {p["area_id"] for p in self.data["proxies"].values()}
         if (
             not floors
@@ -193,6 +222,7 @@ class RoomRadar:
             "floors": floors,
             "areas": sorted(areas, key=lambda a: a["name"].casefold()),
             "plans": self.data["plans"],
+            "layout": self.data["layout"],
             "people": self.data["people"],
             "bermuda": self.bermuda_status(),
             "can_undo_calibration": self.data["previous_calibration"] is not None,
@@ -231,7 +261,7 @@ class RoomRadar:
             "readings": [
                 {"proxy": self.key(r.proxy), "distance": round(r.distance or 0, 2), "rssi": r.rssi} for r in fresh
             ],
-            "position": self._position(tracked, fresh) if tracked.home else None,
+            **self._position(tracked, fresh),
         }
 
     def _proxy_floor(self, proxy: str) -> str | None:
@@ -240,27 +270,64 @@ class RoomRadar:
                 return floor
         return self.area_floor(self.data["proxies"].get(proxy, {}).get("area_id"))
 
-    def _position(self, tracked: bermuda.Tracked, fresh: list[bermuda.Reading]) -> dict[str, Any] | None:
-        """A point on a plan. The room is always Bermuda's, so the plan never disagrees with its sensors."""
+    def _anchors(self, floor: str, fresh: list[bermuda.Reading]) -> list[tuple[str, bool, Anchor]]:
+        """The proxies that say something about a spot on this floor, in metres from the corner of its picture.
+
+        A proxy on another floor only counts once the two plans are lined up. Without that, nobody knows where on
+        this plan it would be.
+        """
+        plans, align = self.data["plans"], self.data["layout"]["align"]
+        elevations = self._elevations()
+        phone = elevations.get(floor, 0.0) + PHONE_HEIGHT
+        found = []
+        for reading in fresh:
+            proxy = self.key(reading.proxy)
+            other = next((f for f, plan in plans.items() if proxy in plan["proxies"]), None)
+            if other is None or not (scale := plans[other].get("metres_per_px")):
+                continue
+            shift = (0.0, 0.0)
+            if other != floor:
+                if not (floor in align and other in align and floor in elevations and other in elevations):
+                    continue
+                shift = (align[other][0] - align[floor][0], align[other][1] - align[floor][1])
+            spot = plans[other]["proxies"][proxy]
+            anchor = Anchor(
+                spot["x"] * scale + shift[0],
+                spot["y"] * scale + shift[1],
+                reading.distance or 0.0,
+                elevations.get(other, 0.0) + spot.get("z", DEFAULT_PROXY_HEIGHT) - phone,
+                1.0 if other == floor else OTHER_FLOOR_TRUST,
+            )
+            found.append((proxy, other == floor, anchor))
+        return found
+
+    def _position(self, tracked: bermuda.Tracked, fresh: list[bermuda.Reading]) -> dict[str, Any]:
+        """A point on a plan, and the ranges it came from.
+
+        The room is always Bermuda's, so the plan never disagrees with its sensors.
+        """
+        nothing: dict[str, Any] = {"position": None, "ranges": []}
+        if not tracked.home:
+            return nothing
         floor = self.area_floor(tracked.area_id)
         if floor is None and fresh:
             floor = self._proxy_floor(self.key(fresh[0].proxy))
         plan = self.data["plans"].get(floor)
-        if plan is None:
-            return None
-        # Proxies on another floor are left out: their distance goes through a ceiling, not along the plan.
-        anchors = [
-            (spot["x"], spot["y"], r.distance or 0)
-            for r in fresh
-            if (spot := plan["proxies"].get(self.key(r.proxy)))
-        ]
+        if floor is None or plan is None:
+            return nothing
         scale = plan.get("metres_per_px")
+        found = self._anchors(floor, fresh) if scale else []
         point = None
-        if anchors and scale:
-            x, y = locate([(x * scale, y * scale, d) for x, y, d in anchors])
+        if found:
+            x, y = locate([anchor for _, _, anchor in found])
             point = (x / scale, y / scale)
-        elif anchors:
-            point = weighted_centre(anchors)
+        elif not scale:
+            near = [
+                Anchor(spot["x"], spot["y"], r.distance or 0.0)
+                for r in fresh
+                if (spot := plan["proxies"].get(self.key(r.proxy)))
+            ]
+            point = weighted_centre(near) if near else None
         rooms = [r["points"] for r in plan["rooms"] if tracked.area_id and r.get("area_id") == tracked.area_id]
         if rooms:
             if point is None:
@@ -270,13 +337,27 @@ class RoomRadar:
                 options = [keep_in_room(point, room) for room in rooms]
                 point = min(options, key=lambda p: (p[0] - x) ** 2 + (p[1] - y) ** 2)
         if point is None:
-            return None
+            return nothing
         return {
-            "floor_id": floor,
-            "x": round(max(0, min(plan["width"], point[0])), 1),
-            "y": round(max(0, min(plan["height"], point[1])), 1),
-            # How the point was found: from distances, or only that it is in this room or near this proxy.
-            "exact": bool(scale and len(anchors) >= 3),
+            "position": {
+                "floor_id": floor,
+                "x": round(max(0, min(plan["width"], point[0])), 1),
+                "y": round(max(0, min(plan["height"], point[1])), 1),
+                # How the point was found: from distances, or only that it is in this room or near this proxy.
+                "exact": len(found) >= 3,
+            },
+            # Circles on this plan, in its pixels. The radius is along the floor, so that they meet at the phone.
+            "ranges": [
+                {
+                    "proxy": proxy,
+                    "x": round(anchor.x / scale, 1),
+                    "y": round(anchor.y / scale, 1),
+                    "radius": round(anchor.reach / scale, 1),
+                    "distance": round(anchor.distance, 2),
+                    "same_floor": same,
+                }
+                for proxy, same, anchor in found
+            ],
         }
 
     def _proxy(self, proxy: str) -> dict[str, Any]:

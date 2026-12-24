@@ -3,10 +3,26 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from typing import NamedTuple
 
 type Point = tuple[float, float]
 
 MIN_DISTANCE = 0.3  # metres; keeps one very near proxy from outweighing everything
+
+
+class Anchor(NamedTuple):
+    """A proxy and how far away it says somebody is. All in metres."""
+
+    x: float
+    y: float
+    distance: float
+    rise: float = 0.0  # how much higher or lower than the phone the proxy is
+    trust: float = 1.0
+
+    @property
+    def reach(self) -> float:
+        """The distance along the floor, without the height difference."""
+        return max(0.0, self.distance**2 - self.rise**2) ** 0.5
 
 
 def polygon_centre(points: Sequence[Point]) -> Point:
@@ -61,43 +77,43 @@ def keep_in_room(point: Point, points: Sequence[Point]) -> Point:
     return inside if in_polygon(inside, points) else edge
 
 
-def weighted_centre(anchors: Sequence[tuple[float, float, float]]) -> Point:
+def weighted_centre(anchors: Sequence[Anchor]) -> Point:
     """The average of the proxies' positions, the near ones counting for most."""
     total = x = y = 0.0
-    for ax, ay, distance in anchors:
-        weight = 1 / max(distance, MIN_DISTANCE) ** 2
+    for anchor in anchors:
+        weight = anchor.trust / max(anchor.reach, MIN_DISTANCE) ** 2
         total += weight
-        x += ax * weight
-        y += ay * weight
+        x += anchor.x * weight
+        y += anchor.y * weight
     return x / total, y / total
 
 
-def locate(anchors: Sequence[tuple[float, float, float]]) -> Point:
-    """Where somebody is, from (x, y, distance) of each proxy, all in metres.
+def locate(anchors: Sequence[Anchor]) -> Point:
+    """Where on the floor somebody is, from the distance to each proxy.
 
     With three or more proxies this finds the point that fits the distances best, by Gauss-Newton steps from the
     weighted centre. Bluetooth distances are rough, and worse the further they are, so each counts by 1/distance².
-    The steps are damped, which also copes with proxies that stand in a line.
+    The steps are damped, which also copes with proxies that stand in a line or right above the phone.
     """
     x, y = start = weighted_centre(anchors)
     if len(anchors) < 3:
         return start
     for _ in range(25):
-        a = b = c = gx = gy = 0.0
-        for ax, ay, distance in anchors:
-            dx, dy = x - ax, y - ay
-            away = max((dx * dx + dy * dy) ** 0.5, 1e-6)
-            weight = 1 / max(distance, MIN_DISTANCE) ** 2
+        a = b = c = gx = gy = total = 0.0
+        for anchor in anchors:
+            dx, dy = x - anchor.x, y - anchor.y
+            away = max((dx * dx + dy * dy + anchor.rise**2) ** 0.5, 1e-6)
+            weight = anchor.trust / max(anchor.distance, MIN_DISTANCE) ** 2
             jx, jy = dx / away, dy / away
-            error = away - distance
+            error = away - anchor.distance
+            total += weight
             a += weight * jx * jx
             b += weight * jx * jy
             c += weight * jy * jy
             gx += weight * jx * error
             gy += weight * jy * error
-        damping = 0.05 * (a + c) + 1e-9
-        a += damping
-        c += damping
+        a += 0.05 * total
+        c += 0.05 * total
         det = a * c - b * b
         step_x = (c * gx - b * gy) / det
         step_y = (a * gy - b * gx) / det
@@ -106,9 +122,9 @@ def locate(anchors: Sequence[tuple[float, float, float]]) -> Point:
         if step_x * step_x + step_y * step_y < 1e-6:
             break
     # Distances that contradict each other can push the answer well outside the proxies. Stay near them.
-    xs = [p[0] for p in anchors]
-    ys = [p[1] for p in anchors]
-    margin = max(min(p[2] for p in anchors), 1.0)
+    xs = [anchor.x for anchor in anchors]
+    ys = [anchor.y for anchor in anchors]
+    margin = max(min(anchor.reach for anchor in anchors), 1.0)
     return (
         max(min(xs) - margin, min(max(xs) + margin, x)),
         max(min(ys) - margin, min(max(ys) + margin, y)),

@@ -98,7 +98,9 @@ class PlanImageView(HomeAssistantView):
             # A new picture of the same floor: keep the rooms, proxies and scale, stretched to the new size.
             sx, sy = width / old["width"], height / old["height"]
             plan["rooms"] = [{**r, "points": [[x * sx, y * sy] for x, y in r["points"]]} for r in old["rooms"]]
-            plan["proxies"] = {p: {"x": s["x"] * sx, "y": s["y"] * sy} for p, s in old["proxies"].items()}
+            plan["proxies"] = {p: {**s, "x": s["x"] * sx, "y": s["y"] * sy} for p, s in old["proxies"].items()}
+            if "room_height" in old:
+                plan["room_height"] = old["room_height"]
             if old.get("metres_per_px"):
                 plan["metres_per_px"] = old["metres_per_px"] / sx
         radar.data["plans"][floor_id] = plan

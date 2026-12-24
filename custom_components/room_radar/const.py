@@ -25,6 +25,13 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024
 # Areas that are on no floor share this plan, so a home without floors still works.
 NO_FLOOR = "_home"
 
+# Heights in metres. A phone is usually in a hand, in a pocket or on a table.
+DEFAULT_ROOM_HEIGHT = 2.5
+DEFAULT_PROXY_HEIGHT = 1.0
+PHONE_HEIGHT = 1.0
+FLOOR_THICKNESS = 0.3
+OTHER_FLOOR_TRUST = 0.5  # a ceiling weakens the signal, so a proxy on another floor counts for less
+
 FRESH_SECONDS = 30  # a reading older than this says nothing about where someone is now
 OFFLINE_SECONDS = 120  # a proxy that has heard nothing at all for this long counts as offline
 WARN_AFTER_SECONDS = 300  # how long it must stay offline before a repair is raised
