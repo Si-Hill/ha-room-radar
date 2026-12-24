@@ -155,6 +155,27 @@ async def test_position_stays_in_the_room_bermuda_chose(hass: HomeAssistant, rad
     assert 300 <= person["position"]["x"] <= 600
 
 
+async def test_spot_is_steady_until_the_room_changes(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home)
+    left = [advert(HALL, 1), advert(STUDY, 5.1), advert(DEN, 5.1)]  # near (1, 0)
+    right = [advert(HALL, 2.8), advert(STUDY, 3.2), advert(DEN, 5.7)]  # near (2.8, 0)
+    now = monotonic()
+
+    async def x_at(seconds: float, area: str, adverts: list[dict]) -> float:
+        bermuda.dump[PHONE] = phone(home[area], adverts)
+        with patch("custom_components.room_radar.manager.monotonic", return_value=now + seconds):
+            [person] = (await call(hass, ws.ws_live)).result["people"]
+        return person["position"]["x"]
+
+    start = await x_at(0, "Hall", left)
+    assert start < 140
+    assert await x_at(2, "Hall", right) < start + 60  # one odd reading hardly moves the spot
+    assert await x_at(26, "Hall", right) > 240  # but it gets there
+    assert await x_at(28, "Study", right) >= 300  # another room: at once
+    assert await x_at(30, "Hall", left) == pytest.approx(start, abs=1)
+    assert await x_at(90, "Hall", right) > 260  # nothing heard for a minute: the old spot says nothing
+
+
 async def test_old_readings_and_no_scale(hass: HomeAssistant, radar, bermuda, home) -> None:
     _downstairs(radar, home, metres_per_px=None)
     bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 1), advert(STUDY, 0.4, age=300)])

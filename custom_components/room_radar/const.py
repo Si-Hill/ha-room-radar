@@ -32,6 +32,7 @@ PHONE_HEIGHT = 1.0
 FLOOR_THICKNESS = 0.3
 OTHER_FLOOR_TRUST = 0.5  # a ceiling weakens the signal, so a proxy on another floor counts for less
 
+STEADY_SECONDS = 8  # how slowly a spot follows new distances, which jump about by metres from one to the next
 FRESH_SECONDS = 30  # a reading older than this says nothing about where someone is now
 OFFLINE_SECONDS = 120  # a proxy that has heard nothing at all for this long counts as offline
 WARN_AFTER_SECONDS = 300  # how long it must stay offline before a repair is raised

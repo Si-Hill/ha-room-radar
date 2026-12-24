@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from hashlib import blake2b
+from math import exp
 from pathlib import Path
 from secrets import token_hex
 import shutil
@@ -37,6 +38,7 @@ from .const import (
     OTHER_FLOOR_TRUST,
     PHONE_HEIGHT,
     SNAPSHOT_SECONDS,
+    STEADY_SECONDS,
     STORAGE_KEY,
     STORAGE_VERSION,
     WARN_AFTER_SECONDS,
@@ -69,6 +71,8 @@ class RoomRadar:
         self._snapshot: bermuda.Snapshot | None = None
         self._snapshot_at = float("-inf")
         self._missing_since: dict[str, float] = {}
+        # Per person: the room they are in, their averaged spot on that floor's picture, and when that was.
+        self._spots: dict[str, tuple[tuple[str, str | None], tuple[float, float], float]] = {}
         self._stop: CALLBACK_TYPE | None = None
 
     async def async_start(self) -> None:
@@ -98,6 +102,7 @@ class RoomRadar:
             ir.async_delete_issue(self.hass, DOMAIN, f"proxy_offline_{proxy}")
 
     async def async_save(self) -> None:
+        self._spots.clear()  # a plan may have changed, and an old spot would be somewhere else on it
         await self._store.async_save(self.data)
 
     def key(self, address: str) -> str:
@@ -301,6 +306,19 @@ class RoomRadar:
             found.append((proxy, other == floor, anchor))
         return found
 
+    def _steady(self, person: str, room: tuple[str, str | None], point: tuple[float, float]) -> tuple[float, float]:
+        """The spot averaged over the last few readings. Somebody who changes rooms is there at once."""
+        now = monotonic()
+        before = self._spots.get(person)
+        if before and before[0] == room and now - before[2] < FRESH_SECONDS:
+            share = 1 - exp(-(now - before[2]) / STEADY_SECONDS)
+            point = (
+                before[1][0] + (point[0] - before[1][0]) * share,
+                before[1][1] + (point[1] - before[1][1]) * share,
+            )
+        self._spots[person] = (room, point, now)
+        return point
+
     def _position(self, tracked: bermuda.Tracked, fresh: list[bermuda.Reading]) -> dict[str, Any]:
         """A point on a plan, and the ranges it came from.
 
@@ -328,6 +346,8 @@ class RoomRadar:
                 if (spot := plan["proxies"].get(self.key(r.proxy)))
             ]
             point = weighted_centre(near) if near else None
+        if point is not None:
+            point = self._steady(self.key(tracked.address), (floor, tracked.area_id), point)
         rooms = [r["points"] for r in plan["rooms"] if tracked.area_id and r.get("area_id") == tracked.area_id]
         if rooms:
             if point is None:
