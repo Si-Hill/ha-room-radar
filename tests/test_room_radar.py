@@ -504,14 +504,21 @@ async def test_attenuation_from_pins(hass: HomeAssistant, radar, bermuda, home) 
     # Pins whose signals fade with an attenuation of 3 from where the proxies are placed.
     for n in range(14):
         x, y = 40 + n % 7 * 80, 60 + n // 7 * 300
-        signal = {  # one metre reads -70 once the proxy's offset is added
-            radar.key(a): -70 - offset - 30 * log10(dist((x / 100, y / 100), (px, py)))
+        signal = {  # one metre reads -70 with the offset added; 1.5 dB is the lean assumed for Bermuda
+            radar.key(a): -71.5 - offset - 28 * log10(dist((x / 100, y / 100), (px, py)))
             for a, px, py, offset in ((HALL, 0, 0, -4), (STUDY, 6, 0, 0), (DEN, 0, 5, 0))
         }
         assert (await call(hass, ws.ws_add_pin, person=radar.key(PHONE), floor_id="down", x=x, y=y, signal=signal)).error is None
     found = (await call(hass, ws.ws_propose_attenuation)).result
     assert (found["current"], found["pins"], found["readings"]) == (3.3, 14, 42)
-    assert (found["verdict"], found["suggested"]) == ("ok", 3.0)
+    assert (found["verdict"], found["suggested"]) == ("ok", 2.8)
+
+    # Bermuda showing distances much shorter than the signals suggest shifts what the pins are taken to mean.
+    heard = [advert(f"aa:00:00:00:00:{n:02x}", 0.5, rssi=-90) for n in range(5)]
+    for one in heard:
+        one["hist_rssi"], one["hist_stamp"] = [-90] * 6, [one["stamp"]] * 6
+    bermuda.dump[PHONE] = phone(home["Hall"], heard)
+    assert (await call(hass, ws.ws_propose_attenuation)).result["suggested"] < 2.8
 
     await call(hass, ws.ws_save_attenuation, attenuation=3.0)
     assert dict(bermuda.entry.options) == {**before, "attenuation": 3.0}

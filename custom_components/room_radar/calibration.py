@@ -26,6 +26,11 @@ FIT_LOWEST = 2.0  # attenuation outside these means something else is wrong
 FIT_HIGHEST = 4.5
 FIT_NEAREST = 0.5  # metres; nearer than this, a few centimetres change the signal too much to say anything
 FIT_GAIN = 0.1  # how much smaller the typical distance error has to get before a new value is worth saving
+FIT_STEP = 0.3  # a change this small makes too little difference to be worth saving
+LEAN_PAIRS = 5  # phone and proxy pairs needed to measure how Bermuda's distances lean
+LEAN_SAMPLES = 5  # recent signals needed for one of those pairs
+LEAN_USUAL = 1.5  # dB, assumed when it can't be measured
+LEAN_MOST = 4.0
 
 
 @dataclass
@@ -109,6 +114,19 @@ def propose_phone(
     return (0.0 if own == ref_power else own), warnings
 
 
+def smoothing_lean(heard: Sequence[tuple[float, float]], attenuation: float) -> float:
+    """How much stronger, in dB, the signal behind Bermuda's distances is than the middle signal a proxy hears.
+
+    Bermuda smooths a distance towards its closer readings, while a pin keeps the middle one. Each entry of heard is
+    Bermuda's distance and, for the same phone and proxy, how far the middle of its recent signals (corrected by the
+    proxy's offset) is below the signal at one metre. With too few to go on, the usual lean is assumed.
+    """
+    leans = [-10 * attenuation * log10(distance) - signal for distance, signal in heard if distance > 0]
+    if len(leans) < LEAN_PAIRS:
+        return LEAN_USUAL
+    return min(max(median(leans), 0.0), LEAN_MOST)
+
+
 def _distance_error(readings: Sequence[tuple[float, float]], attenuation: float) -> float:
     """The typical difference in metres between the distance Bermuda would give and the real one."""
     return median(abs(10 ** (-signal / (10 * attenuation)) - real) for real, signal in readings)
@@ -140,7 +158,7 @@ def fit_attenuation(readings: Sequence[tuple[float, float]], attenuation: float,
         return {**result, "verdict": "unlikely"}
     found = round(found, 1)
     before, after = _distance_error(readings, attenuation), _distance_error(readings, found)
-    better = found != round(attenuation, 2) and after <= before * (1 - FIT_GAIN)
+    better = abs(found - attenuation) > FIT_STEP + 1e-6 and after <= before * (1 - FIT_GAIN)
     return {
         **result,
         "verdict": "ok" if better else "same",

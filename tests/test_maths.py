@@ -4,7 +4,7 @@ from math import dist, log10
 
 import pytest
 
-from custom_components.room_radar.calibration import fit_attenuation, propose, propose_phone
+from custom_components.room_radar.calibration import fit_attenuation, propose, propose_phone, smoothing_lean
 from custom_components.room_radar.pins import match, confidence
 from custom_components.room_radar.positions import Anchor, depth_inside, height_above, in_polygon, keep_in_room, locate, polygon_centre
 
@@ -176,4 +176,13 @@ def test_attenuation_is_worked_out_from_pins() -> None:
     assert fit_attenuation(readings, 2.3, pins=7)["verdict"] == "few"
     assert fit_attenuation([(5.0, -60.0)] * 50, 2.3, pins=10)["verdict"] == "unlikely"  # 8.6
     assert fit_attenuation([(1.0, -5.0)] * 50, 2.3, pins=10)["verdict"] == "few"
+    assert fit_attenuation(readings, 2.7, pins=10)["verdict"] == "same"  # too close to bother with
+
+
+def test_how_far_bermudas_distances_lean() -> None:
+    # A middle signal of -20 is 4.64 m at 3.0. Bermuda showing 4 m means it used one about 2 dB stronger.
+    assert smoothing_lean([(4.0, -20.0)] * 8, 3.0) == pytest.approx(1.94, abs=0.01)
+    assert smoothing_lean([(4.0, -20.0)] * 4, 3.0) == 1.5  # too few to measure
+    assert smoothing_lean([(9.0, -20.0)] * 8, 3.0) == 0
+    assert smoothing_lean([(1.0, -20.0)] * 8, 3.0) == 4
 

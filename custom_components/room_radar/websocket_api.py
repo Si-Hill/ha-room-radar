@@ -6,6 +6,7 @@ from collections.abc import Callable, Coroutine
 from functools import wraps
 from math import isfinite
 from secrets import token_hex
+from statistics import median
 from time import time
 from typing import Any
 
@@ -15,7 +16,13 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
 from . import bermuda
-from .calibration import fit_attenuation, propose, propose_phone
+from .calibration import (
+    LEAN_SAMPLES,
+    fit_attenuation,
+    propose,
+    propose_phone,
+    smoothing_lean,
+)
 from .const import BERMUDA_ATTENUATION, BERMUDA_REF_POWER, BERMUDA_RSSI_OFFSETS, DOMAIN, MOST_PINS
 from .manager import RoomRadar, image_dir
 
@@ -378,8 +385,19 @@ async def ws_save_calibration(hass, connection, msg, radar: RoomRadar) -> None:
 async def ws_propose_attenuation(hass, connection, msg, radar: RoomRadar) -> dict[str, Any]:
     """Work out the attenuation from the pins. Nothing is saved."""
     current = _calibration(hass, radar)[1]
-    readings, pins = radar.pin_readings(current[BERMUDA_RSSI_OFFSETS])
-    attenuation = current[BERMUDA_ATTENUATION]
+    offsets, attenuation = current[BERMUDA_RSSI_OFFSETS], current[BERMUDA_ATTENUATION]
+    readings, pins = radar.pin_readings(offsets)
+    snapshot = await radar.async_snapshot()
+    heard = [
+        (r.distance, median(rssi for _stamp, rssi in r.history[:10]) + offsets.get(r.proxy, 0) - strength)
+        for tracked in (snapshot.tracked if snapshot else ())
+        for strength in (tracked.ref_power or current[BERMUDA_REF_POWER],)
+        for r in tracked.readings
+        if r.distance and len(r.history) >= LEAN_SAMPLES
+    ]
+    lean = smoothing_lean(heard, attenuation)
+    # The pins hold the middle signal, so shift them to what Bermuda's own distances would be worked out from.
+    readings = [(real, signal + lean) for real, signal in readings]
     return {"current": attenuation, **fit_attenuation(readings, attenuation, pins)}
 
 
