@@ -4,7 +4,7 @@ from math import dist, log10
 
 import pytest
 
-from custom_components.room_radar.calibration import propose, propose_phone
+from custom_components.room_radar.calibration import fit_attenuation, propose, propose_phone
 from custom_components.room_radar.pins import match, confidence
 from custom_components.room_radar.positions import Anchor, depth_inside, height_above, in_polygon, keep_in_room, locate, polygon_centre
 
@@ -163,3 +163,17 @@ def test_confidence_checks_a_pin_against_the_others() -> None:
     # Alone in its room it can't be checked, however unlike the others it is.
     assert confidence(here, "hall", [("study", far)]) == (0.5, False)
     assert confidence(here, "hall", [("study", twin)]) == (0.0, False)
+
+
+def test_attenuation_is_worked_out_from_pins() -> None:
+    # Signals that fade with an attenuation of 3, at 1 to 9 metres.
+    readings = [(float(real), -30 * log10(real)) for real in range(1, 10)] * 6
+
+    found = fit_attenuation(readings, 2.3, pins=10)
+    assert (found["verdict"], found["suggested"]) == ("ok", 3.0)
+    assert found["error_then"] < 0.01 < found["error_now"]
+    assert fit_attenuation(readings, 3.0, pins=10)["verdict"] == "same"
+    assert fit_attenuation(readings, 2.3, pins=7)["verdict"] == "few"
+    assert fit_attenuation([(5.0, -60.0)] * 50, 2.3, pins=10)["verdict"] == "unlikely"  # 8.6
+    assert fit_attenuation([(1.0, -5.0)] * 50, 2.3, pins=10)["verdict"] == "few"
+

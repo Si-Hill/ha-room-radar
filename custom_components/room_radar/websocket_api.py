@@ -15,7 +15,7 @@ from homeassistant.components import websocket_api
 from homeassistant.core import HomeAssistant, callback
 
 from . import bermuda
-from .calibration import propose, propose_phone
+from .calibration import fit_attenuation, propose, propose_phone
 from .const import BERMUDA_ATTENUATION, BERMUDA_REF_POWER, BERMUDA_RSSI_OFFSETS, DOMAIN, MOST_PINS
 from .manager import RoomRadar, image_dir
 
@@ -99,6 +99,8 @@ def async_register(hass: HomeAssistant) -> None:
         ws_propose,
         ws_save_calibration,
         ws_undo_calibration,
+        ws_propose_attenuation,
+        ws_save_attenuation,
         ws_phones,
         ws_propose_phone,
         ws_save_phone,
@@ -367,6 +369,30 @@ async def ws_save_calibration(hass, connection, msg, radar: RoomRadar) -> None:
             BERMUDA_RSSI_OFFSETS: offsets,
         },
     )
+
+
+@websocket_api.websocket_command({vol.Required("type"): "room_radar/propose_attenuation"})
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_radar
+async def ws_propose_attenuation(hass, connection, msg, radar: RoomRadar) -> dict[str, Any]:
+    """Work out the attenuation from the pins. Nothing is saved."""
+    current = _calibration(hass, radar)[1]
+    readings, pins = radar.pin_readings(current[BERMUDA_RSSI_OFFSETS])
+    attenuation = current[BERMUDA_ATTENUATION]
+    return {"current": attenuation, **fit_attenuation(readings, attenuation, pins)}
+
+
+@websocket_api.websocket_command(
+    {vol.Required("type"): "room_radar/save_attenuation", vol.Required("attenuation"): _between(1, 10)}
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+@_with_radar
+async def ws_save_attenuation(hass, connection, msg, radar: RoomRadar) -> None:
+    """Save the attenuation alone to Bermuda, after keeping what it had."""
+    entry, current = _calibration(hass, radar)
+    await _async_replace(hass, radar, entry, current, {**current, BERMUDA_ATTENUATION: msg["attenuation"]})
 
 
 @websocket_api.websocket_command({vol.Required("type"): "room_radar/undo_calibration"})

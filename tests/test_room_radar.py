@@ -3,6 +3,7 @@
 from time import monotonic
 from types import SimpleNamespace
 from unittest.mock import patch
+from math import dist, log10
 
 import pytest
 import voluptuous as vol
@@ -327,6 +328,8 @@ async def test_only_administrators_change_things(hass: HomeAssistant, radar) -> 
         (ws.ws_propose, {"person": "x", "one_metre": {}}),
         (ws.ws_save_calibration, {"ref_power": -70, "attenuation": 3, "offsets": {}}),
         (ws.ws_undo_calibration, {}),
+        (ws.ws_propose_attenuation, {}),
+        (ws.ws_save_attenuation, {"attenuation": 3}),
         (ws.ws_phones, {}),
         (ws.ws_propose_phone, {"person": "x", "one_metre": {"x": -70}}),
         (ws.ws_save_phone, {"person": "x", "ref_power": 0}),
@@ -490,6 +493,30 @@ async def test_save_and_undo_calibration(hass: HomeAssistant, radar, bermuda) ->
     assert dict(bermuda.entry.options) == options
     await call(hass, ws.ws_undo_calibration)
     assert bermuda.entry.options["ref_power"] == -68
+
+
+async def test_attenuation_from_pins(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home, metres_per_px=0.01)
+    bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 2), advert(STUDY, 3), advert(DEN, 4)])
+    before = dict(bermuda.entry.options)
+    assert (await call(hass, ws.ws_propose_attenuation)).result["verdict"] == "few"
+
+    # Pins whose signals fade with an attenuation of 3 from where the proxies are placed.
+    for n in range(14):
+        x, y = 40 + n % 7 * 80, 60 + n // 7 * 300
+        signal = {  # one metre reads -70 once the proxy's offset is added
+            radar.key(a): -70 - offset - 30 * log10(dist((x / 100, y / 100), (px, py)))
+            for a, px, py, offset in ((HALL, 0, 0, -4), (STUDY, 6, 0, 0), (DEN, 0, 5, 0))
+        }
+        assert (await call(hass, ws.ws_add_pin, person=radar.key(PHONE), floor_id="down", x=x, y=y, signal=signal)).error is None
+    found = (await call(hass, ws.ws_propose_attenuation)).result
+    assert (found["current"], found["pins"], found["readings"]) == (3.3, 14, 42)
+    assert (found["verdict"], found["suggested"]) == ("ok", 3.0)
+
+    await call(hass, ws.ws_save_attenuation, attenuation=3.0)
+    assert dict(bermuda.entry.options) == {**before, "attenuation": 3.0}
+    await call(hass, ws.ws_undo_calibration)
+    assert dict(bermuda.entry.options) == before
 
 
 async def test_calibrating_a_phone(hass: HomeAssistant, radar, bermuda, home) -> None:

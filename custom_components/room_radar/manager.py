@@ -26,6 +26,8 @@ from homeassistant.util import dt as dt_util
 from . import bermuda
 from .const import (
     AWAY,
+    BERMUDA_ATTENUATION,
+    BERMUDA_DEFAULT_ATTENUATION,
     BERMUDA_DEFAULT_REF_POWER,
     BERMUDA_DOMAIN,
     BERMUDA_REF_POWER,
@@ -489,6 +491,38 @@ class RoomRadar:
                 return True
         return False
 
+    def pin_readings(self, offsets: Mapping[str, float]) -> tuple[list[tuple[float, float]], int]:
+        """For every current pin and proxy: the real distance, and the corrected signal. Also how many pins gave one.
+
+        offsets are Bermuda's, by proxy address.
+        """
+        plans, align, elevations = self.data["plans"], self.data["layout"]["align"], self._elevations()
+        readings: list[tuple[float, float]] = []
+        used = 0
+        for pin in self.data["pins"]:
+            floor = pin["floor_id"]
+            if not (scale := plans.get(floor, {}).get("metres_per_px")) or self.pin_stale(pin):
+                continue
+            before = len(readings)
+            for proxy, signal in pin["signal"].items():
+                other = next((f for f, plan in plans.items() if proxy in plan["proxies"]), None)
+                if other is None or proxy not in self.data["proxies"] or not (there := plans[other].get("metres_per_px")):
+                    continue
+                shift, rise = (0.0, 0.0), 0.0
+                if other != floor:
+                    if not (floor in align and other in align and floor in elevations and other in elevations):
+                        continue
+                    shift = (align[other][0] - align[floor][0], align[other][1] - align[floor][1])
+                    rise = elevations[other] - elevations[floor]
+                spot = plans[other]["proxies"][proxy]
+                real = dist(
+                    (spot["x"] * there + shift[0], spot["y"] * there + shift[1], rise + spot.get("z", DEFAULT_PROXY_HEIGHT)),
+                    (pin["x"] * scale, pin["y"] * scale, PHONE_HEIGHT),
+                )
+                readings.append((real, signal + offsets.get(self.data["proxies"][proxy]["address"], 0)))
+            used += len(readings) > before
+        return readings, used
+
     def pins(self) -> list[dict[str, Any]]:
         """The pins for the panel, newest first. One with no room, or a proxy that moved, has no confidence."""
         usable = [
@@ -542,9 +576,11 @@ class RoomRadar:
     def _floor_signals(self, person: str, fresh: list[bermuda.Reading], floors: tuple[str, str]) -> tuple[float, ...]:
         """How well each of two floors' proxies hear the phone, in dB, from the best ones of each."""
         heard: dict[str, list[float]] = {floor: [] for floor in floors}
+        entry = bermuda.async_entry(self.hass)
+        fade = bermuda.read_calibration(entry)[BERMUDA_ATTENUATION] if entry else BERMUDA_DEFAULT_ATTENUATION
         for reading in fresh:
             if (floor := self._proxy_floor(self.key(reading.proxy))) in heard:
-                heard[floor].append(-23 * log10(max(reading.distance or 0.0, 0.1)))
+                heard[floor].append(-10 * fade * log10(max(reading.distance or 0.0, 0.1)))
         there = [sum(self._proxy_floor(p) == floor for p in self.data["proxies"]) for floor in floors]
         count = max(1, min(FLOOR_PROXIES, *there))
         scores = tuple(sum((sorted(heard[f], reverse=True) + [SILENT] * count)[:count]) / count for f in floors)

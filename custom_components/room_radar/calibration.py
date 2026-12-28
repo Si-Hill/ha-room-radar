@@ -20,6 +20,12 @@ ATTENUATION_MAX = 6.0
 MIN_WALK_DISTANCE = 2.0  # metres; nearer than this says little about how the signal fades
 DISAGREE = 8  # dB between proxies, measured with the same phone at the same distance
 LARGE_OFFSET = 10  # dB; more than this is usually a bad measurement, not a deaf proxy
+FIT_PINS = 8  # fewer pins than this say too little about a whole house
+FIT_READINGS = 40  # a reading is one proxy's signal at one pin
+FIT_LOWEST = 2.0  # attenuation outside these means something else is wrong
+FIT_HIGHEST = 4.5
+FIT_NEAREST = 0.5  # metres; nearer than this, a few centimetres change the signal too much to say anything
+FIT_GAIN = 0.1  # how much smaller the typical distance error has to get before a new value is worth saving
 
 
 @dataclass
@@ -101,3 +107,44 @@ def propose_phone(
     if abs(own - ref_power) > LARGE_OFFSET:
         warnings.append("large")
     return (0.0 if own == ref_power else own), warnings
+
+
+def _distance_error(readings: Sequence[tuple[float, float]], attenuation: float) -> float:
+    """The typical difference in metres between the distance Bermuda would give and the real one."""
+    return median(abs(10 ** (-signal / (10 * attenuation)) - real) for real, signal in readings)
+
+
+def fit_attenuation(readings: Sequence[tuple[float, float]], attenuation: float, pins: int) -> dict[str, Any]:
+    """The attenuation that best explains signals recorded at known spots.
+
+    Each reading is the real distance from a proxy to a pin, and the signal there corrected by the proxy's offset,
+    less the signal at one metre. The signal at one metre is left alone: proxies and phones were measured against it,
+    and pins are stored relative to it. So only the fade is fitted. Walls count, as they do in real use.
+
+    The verdict is "ok" if the value is worth saving, otherwise "few", "unlikely" or "same".
+    """
+    readings = [(max(real, FIT_NEAREST), signal) for real, signal in readings]
+    result: dict[str, Any] = {"verdict": "few", "suggested": None, "pins": pins, "readings": len(readings)}
+    if pins < FIT_PINS or len(readings) < FIT_READINGS:
+        return result
+    points = [(10 * log10(real), signal) for real, signal in readings]
+    found = attenuation
+    for _ in range(30):
+        # A reading more than 6 dB from the line counts for less, so that one odd echo can't steer the answer.
+        weights = [min(1.0, 6 / max(abs(signal + found * x), 1e-9)) for x, signal in points]
+        bottom = sum(w * x * x for w, (x, _signal) in zip(weights, points, strict=True))
+        if not bottom:
+            return result  # every pin is one metre from its proxies, which says nothing about fading
+        found = -sum(w * x * signal for w, (x, signal) in zip(weights, points, strict=True)) / bottom
+    if not FIT_LOWEST <= found <= FIT_HIGHEST:
+        return {**result, "verdict": "unlikely"}
+    found = round(found, 1)
+    before, after = _distance_error(readings, attenuation), _distance_error(readings, found)
+    better = found != round(attenuation, 2) and after <= before * (1 - FIT_GAIN)
+    return {
+        **result,
+        "verdict": "ok" if better else "same",
+        "suggested": found,
+        "error_now": round(before, 2),
+        "error_then": round(after, 2),
+    }

@@ -1450,7 +1450,10 @@ class RoomRadarPanel extends HTMLElement {
         <section class="card"><h2>Fine Tune</h2>
         <p>Show Room Radar where a phone really is. It remembers how the proxies hear a phone there, and puts anybody who is heard the same way in that room.</p>
         <p class="hint">Add a pin or two in every room, and more where it gets things wrong. Where no pin fits well, it works as before. If you move a proxy, its older pins stop counting.</p>
-        <div id="pins"></div><div class="row"><button class="btn go" data-act="pnew">Add a pin</button></div></section></div>
+        <div id="pins"></div><div class="row"><button class="btn go" data-act="pnew">Add a pin</button></div>
+        <h3>Attenuation</h3>
+        <p class="hint">How fast the signal fades in your home. Your pins are spots at known distances from the proxies, so they can work it out, walls and all.</p>
+        <div id="fade"></div><div class="row"><button class="btn" data-act="fade">Calculate attenuation</button></div></section></div>
         <div><section class="card"><h2>Device Calibration</h2>
         <p>Some phones and watches send a weaker or stronger signal than others, so they seem further away or closer than they are. This measures one device and corrects its distance to every proxy.</p>
         <p class="hint">Do Proxy Calibration first. This rarely changes which room somebody is in, but it helps a phone that keeps dropping out because it seems too far away.</p>
@@ -1491,6 +1494,24 @@ class RoomRadarPanel extends HTMLElement {
     if (box) box.innerHTML = html;
     const map = this._main.querySelector("#confidence");
     if (map) { map.innerHTML = this._confidenceHtml(); this._loadImages(); }
+  }
+
+  /* Asks what attenuation the pins point to. Nothing is saved until the button under the answer is tapped. */
+  async _calculateFade() {
+    let html;
+    try {
+      const r = await this._ws("propose_attenuation");
+      const have = `${r.pins === 1 ? "1 pin" : `${r.pins} pins`}`;
+      const errors = r.error_now == null ? "" : `<p>With your ${have}, distances are typically out by <b>${metres(r.error_now)}</b> now and <b>${metres(r.error_then)}</b> with ${r.suggested.toFixed(1)}.</p>`;
+      if (r.verdict === "few") html = `<p class="warntext">There aren't enough pins to go on: ${have} so far. Add at least 8, spread around the house.</p>`;
+      else if (r.verdict === "unlikely") html = `<p class="warntext">The pins point to a value that no home is likely to have, so nothing is suggested. Check that the plans' scale and the proxies' places and heights are right, and delete any pin that is in the wrong spot.</p>`;
+      else if (r.verdict === "same") html = `<p><b>Keep ${r.current}.</b> Another value wouldn't make the distances clearly better.</p>${errors}`;
+      else html = `<p>Now <b>${r.current}</b>, suggested <b>${r.suggested.toFixed(1)}</b>.</p>${errors}
+        <p class="hint">Saving restarts Bermuda for a few seconds. Your pins, proxy corrections and device calibrations stay right, so none need redoing. To undo it, use Go back to the previous calibration, under Proxy Calibration. Readings taken further away in that wizard would replace this value.</p>
+        <div class="row"><button class="btn go" data-act="fsave" data-id="${r.suggested}">Save ${r.suggested.toFixed(1)} to Bermuda</button></div>`;
+    } catch (err) { html = `<p class="warntext">${esc(err?.message || "The attenuation could not be worked out.")}</p>`; }
+    const box = this._main.querySelector("#fade");
+    if (box) box.innerHTML = html;
   }
 
   /* Pins by room, lowest number first. Each number is the one on that pin's dot on the plans. */
@@ -1938,6 +1959,15 @@ class RoomRadarPanel extends HTMLElement {
         w.busy = false; this._renderWizard();
         break;
       }
+      case "fade": el.disabled = true; await this._calculateFade(); el.disabled = false; break;
+      case "fsave":
+        el.disabled = true;
+        try {
+          await this._ws("save_attenuation", { attenuation: Number(id) });
+          this._toast("Saved to Bermuda.");
+          this._renderWizard();
+        } catch (err) { el.disabled = false; this._toast(err?.message || "That didn't work.", true); }
+        break;
       case "wundo":
         this._confirm("Go back to the previous calibration?", "Bermuda gets the values from before the last change, and restarts. Doing this again swaps them back.", "Go back", async () => {
           await this._ws("undo_calibration");
