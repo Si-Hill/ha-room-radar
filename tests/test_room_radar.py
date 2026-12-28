@@ -275,6 +275,28 @@ async def test_pins_keep_their_numbers(hass: HomeAssistant, radar, bermuda, home
     assert again.data["pins"] == [{**pin, "n": n} for n, pin in enumerate(old, 1)]
 
 
+async def test_pins_test_themselves(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home)
+    bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 2), advert(STUDY, 3)])
+
+    async def add(x: int, hall: int, study: int):
+        signal = {radar.key(HALL): hall, radar.key(STUDY): study}
+        await call(hass, ws.ws_add_pin, person=radar.key(PHONE), floor_id="down", x=x, y=100, signal=signal)
+
+    async def results() -> list[tuple]:
+        found = (await call(hass, ws.ws_pins)).result["pins"]
+        return [(pin["n"], pin["right"], pin["reads"]) for pin in sorted(found, key=lambda pin: pin["n"])]
+
+    await add(100, -60, -85)  # Hall
+    assert await results() == [(1, None, None)]
+    await add(150, -61, -84)  # Hall, much the same
+    await add(450, -85, -60)  # Study
+    await add(500, -64, -81)  # Study, but heard much like the Hall
+    assert await results() == [(1, True, "Hall"), (2, True, "Hall"), (3, False, None), (4, False, "Hall")]
+    [newest, *_] = (await call(hass, ws.ws_pins)).result["pins"]
+    assert newest["signal"] == {radar.key(HALL): 6, radar.key(STUDY): -11}  # relative to the -70 at one metre
+
+
 async def test_old_readings_and_no_scale(hass: HomeAssistant, radar, bermuda, home) -> None:
     _downstairs(radar, home, metres_per_px=None)
     bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 1), advert(STUDY, 0.4, age=300)])

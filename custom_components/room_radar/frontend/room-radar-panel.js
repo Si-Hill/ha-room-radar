@@ -1522,10 +1522,14 @@ class RoomRadarPanel extends HTMLElement {
       if (!rooms.has(key)) rooms.set(key, { name: p.room, pins: [] });
       rooms.get(key).pins.push(p);
     }
-    const row = (p, room) => `<li><span class="pinno" style="--c:${pinColour(p.score)}">${p.n}</span><span class="grow">${esc(who(p.person))} <small>${ago(Date.now() / 1000 - p.at)}${p.stale ? `. <span class="warntext">A proxy has moved since, so it no longer counts.</span>` : ""}</small></span><button class="ic" data-act="pdelete" data-id="${esc(p.id)}" aria-label="Delete pin ${p.n}${room ? ` in ${esc(room)}` : ""}">${icon("trash")}</button></li>`;
+    const tally = (list) => { const tested = list.filter((p) => p.right != null); return { tested: tested.length, right: tested.filter((p) => p.right).length, unclear: tested.filter((p) => !p.right && !p.reads).length }; };
+    const verdict = (p) => (p.right == null ? (p.checked === false ? ". Only pin in this room, so it can't be tested" : "") : p.right ? ". Reads right" : p.reads ? `. <span class="warntext">Reads as ${esc(p.reads)}</span>` : `. <span class="warntext">No clear match</span>`);
+    const all = tally(pins);
+    const total = all.tested ? `<p><b>${all.right} of ${all.tested}</b> tested pins read as their own room.</p><p class="hint">Each pin is matched against all the others, using every proxy it recorded. ${all.tested - all.right - all.unclear} read as another room, and ${all.unclear} match none clearly, so Bermuda decides there.</p>` : "";
+    const row = (p, room) => `<li><span class="pinno" style="--c:${pinColour(p.score)}">${p.n}</span><span class="grow">${esc(who(p.person))} <small>${ago(Date.now() / 1000 - p.at)}${verdict(p)}${p.stale ? `. <span class="warntext">A proxy has moved since, so it no longer counts.</span>` : ""}</small></span><button class="ic" data-act="pdelete" data-id="${esc(p.id)}" aria-label="Delete pin ${p.n}${room ? ` in ${esc(room)}` : ""}">${icon("trash")}</button></li>`;
     // Rooms by name, and pins that are in no room last.
-    return [...rooms.values()].sort((a, b) => !a.name - !b.name || String(a.name).localeCompare(String(b.name)))
-      .map((r) => `<h4 class="pinroom">${esc(r.name || "Not in a room")} <small>${r.pins.length === 1 ? "1 pin" : `${r.pins.length} pins`}</small></h4><ul class="list phones">${r.pins.map((p) => row(p, r.name)).join("")}</ul>`).join("");
+    return total + [...rooms.values()].sort((a, b) => !a.name - !b.name || String(a.name).localeCompare(String(b.name)))
+      .map((r) => [r, tally(r.pins)]).map(([r, t]) => `<h4 class="pinroom">${esc(r.name || "Not in a room")} <small>${r.pins.length === 1 ? "1 pin" : `${r.pins.length} pins`}${t.tested ? `, ${t.right} of ${t.tested} right` : ""}</small></h4><ul class="list phones">${r.pins.map((p) => row(p, r.name)).join("")}</ul>`).join("");
   }
 
   /* A numbered dot for each pin. Pins too close to tell apart are set out side by side, so every number shows. */

@@ -524,7 +524,12 @@ class RoomRadar:
         return readings, used
 
     def pins(self) -> list[dict[str, Any]]:
-        """The pins for the panel, newest first. One with no room, or a proxy that moved, has no confidence."""
+        """The pins for the panel, newest first. One with no room, or a proxy that moved, has no confidence.
+
+        Each pin that shares its room with another is also tested: matched against all the others, as if it were a
+        phone heard just now. "right" says whether that lands in its own room, and "reads" which room it lands in,
+        which is None when no pin is clearly it.
+        """
         usable = [
             ((pin["floor_id"], room["id"]), pin)
             for pin in self.data["pins"]
@@ -534,11 +539,15 @@ class RoomRadar:
         found = []
         for pin in reversed(self.data["pins"]):
             room = self.pin_room(pin)
-            score = checked = None
+            score = checked = right = reads = None
             if pin["id"] in where:
                 others = [(r, other) for r, other in usable if other["id"] != pin["id"]]
                 score, checked = confidence(pin, where[pin["id"]], others)
                 score = round(score, 2)
+                if checked:
+                    there = match(pin["signal"], others, pin["person"], None)
+                    right = bool(there) and there[0] == where[pin["id"]]
+                    reads = self.pin_room(there[1])["name"] if there else None
             found.append(
                 {
                     **{k: pin[k] for k in ("id", "n", "person", "floor_id", "at", "x", "y")},
@@ -547,6 +556,9 @@ class RoomRadar:
                     "stale": self.pin_stale(pin),
                     "score": score,
                     "checked": checked,
+                    "right": right,
+                    "reads": reads,
+                    "signal": pin["signal"],
                 }
             )
         return found
