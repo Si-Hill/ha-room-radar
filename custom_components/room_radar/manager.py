@@ -112,6 +112,10 @@ class RoomRadar:
             "previous_ref_power": stored.get("previous_ref_power", {}),  # by phone
             "pins": stored.get("pins", []),
         }
+        # Pins recorded before they had numbers get them in the order they were made.
+        for pin in self.data["pins"]:
+            if "n" not in pin:
+                pin["n"] = self.next_pin_number()
         if not stored:
             await self.async_save()
         self._stop = [
@@ -466,6 +470,10 @@ class RoomRadar:
             for proxy, spot in plan["proxies"].items()
         }
 
+    def next_pin_number(self) -> int:
+        """A pin keeps its number for good, so that deleting one doesn't renumber the rest."""
+        return 1 + max((pin.get("n", 0) for pin in self.data["pins"]), default=0)
+
     def pin_room(self, pin: Mapping[str, Any]) -> dict[str, Any] | None:
         plan = self.data["plans"].get(pin["floor_id"])
         rooms = plan["rooms"] if plan else []
@@ -499,7 +507,7 @@ class RoomRadar:
                 score = round(score, 2)
             found.append(
                 {
-                    **{k: pin[k] for k in ("id", "person", "floor_id", "at", "x", "y")},
+                    **{k: pin[k] for k in ("id", "n", "person", "floor_id", "at", "x", "y")},
                     "room": room["name"] if room else None,
                     "room_id": room["id"] if room else None,
                     "stale": self.pin_stale(pin),

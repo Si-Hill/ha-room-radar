@@ -500,7 +500,7 @@ async def ws_add_pin(hass, connection, msg, radar: RoomRadar) -> None:
     if len(signal) < 2:
         raise vol.Invalid("A pin needs at least two proxies that are placed on a plan to hear the phone.")
     radar.data["pins"].append(
-        {**pin, "id": token_hex(8), "person": msg["person"], "at": time(), "signal": signal, "proxies": spots}
+        {**pin, "id": token_hex(8), "n": radar.next_pin_number(), "person": msg["person"], "at": time(), "signal": signal, "proxies": spots}
     )
     await radar.async_save()
 

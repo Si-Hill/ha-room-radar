@@ -1485,7 +1485,7 @@ class RoomRadarPanel extends HTMLElement {
       const { pins } = await this._ws("pins");
       this._pinList = pins;
       const who = (id) => this._live.people.find((p) => p.id === id)?.name || "A device";
-      html = pins.length ? `<ul class="list phones">${pins.map((p) => `<li><span class="grow">${esc(p.room || "Not in a room")} <small>${esc(who(p.person))}, ${ago(Date.now() / 1000 - p.at)}${p.stale ? `. <span class="warntext">A proxy has moved since, so it no longer counts.</span>` : ""}</small></span><button class="ic" data-act="pdelete" data-id="${esc(p.id)}" aria-label="Delete the pin in ${esc(p.room || "no room")}">${icon("trash")}</button></li>`).join("")}</ul>` : `<p class="hint">No pins yet.</p>`;
+      html = pins.length ? this._pinListHtml(pins, who) : `<p class="hint">No pins yet.</p>`;
     } catch (err) { html = `<p class="warntext">${esc(err?.message || "The pins could not be read.")}</p>`; }
     const box = this._main.querySelector("#pins");
     if (box) box.innerHTML = html;
@@ -1493,9 +1493,32 @@ class RoomRadarPanel extends HTMLElement {
     if (map) { map.innerHTML = this._confidenceHtml(); this._loadImages(); }
   }
 
+  /* Pins by room, lowest number first. Each number is the one on that pin's dot on the plans. */
+  _pinListHtml(pins, who) {
+    const rooms = new Map();
+    for (const p of [...pins].sort((a, b) => a.n - b.n)) {
+      const key = p.room ? `${p.floor_id} ${p.room_id}` : "";
+      if (!rooms.has(key)) rooms.set(key, { name: p.room, pins: [] });
+      rooms.get(key).pins.push(p);
+    }
+    const row = (p, room) => `<li><span class="pinno" style="--c:${pinColour(p.score)}">${p.n}</span><span class="grow">${esc(who(p.person))} <small>${ago(Date.now() / 1000 - p.at)}${p.stale ? `. <span class="warntext">A proxy has moved since, so it no longer counts.</span>` : ""}</small></span><button class="ic" data-act="pdelete" data-id="${esc(p.id)}" aria-label="Delete pin ${p.n}${room ? ` in ${esc(room)}` : ""}">${icon("trash")}</button></li>`;
+    // Rooms by name, and pins that are in no room last.
+    return [...rooms.values()].sort((a, b) => !a.name - !b.name || String(a.name).localeCompare(String(b.name)))
+      .map((r) => `<h4 class="pinroom">${esc(r.name || "Not in a room")} <small>${r.pins.length === 1 ? "1 pin" : `${r.pins.length} pins`}</small></h4><ul class="list phones">${r.pins.map((p) => row(p, r.name)).join("")}</ul>`).join("");
+  }
+
+  /* A numbered dot for each pin. Pins too close to tell apart are set out side by side, so every number shows. */
   _pinDots(floor) {
-    const plan = this._plan(floor);
-    return this._pinList.filter((p) => p.floor_id === floor).map((p) => `<span class="pindot" style="${this._at(plan, p.x, p.y)};--c:${pinColour(p.score)}" title="${esc(p.room || "Not in a room")}${p.stale ? ", out of date" : p.checked === false ? ", only pin in this room" : ""}"></span>`).join("");
+    const plan = this._plan(floor), near = plan.width * 0.05, heaps = [];
+    for (const p of this._pinList.filter((q) => q.floor_id === floor).sort((a, b) => a.n - b.n)) {
+      const heap = heaps.find((h) => Math.hypot(h[0].x - p.x, h[0].y - p.y) < near);
+      if (heap) heap.push(p);
+      else heaps.push([p]);
+    }
+    return heaps.map((heap) => {
+      const x = heap.reduce((sum, p) => sum + p.x, 0) / heap.length, y = heap.reduce((sum, p) => sum + p.y, 0) / heap.length;
+      return heap.map((p, i) => `<span class="pindot" style="${this._at(plan, x, y)};--c:${pinColour(p.score)};--dx:${(i - (heap.length - 1) / 2) * 21}px" title="Pin ${p.n}, ${esc(p.room || "not in a room")}${p.stale ? ", out of date" : p.checked === false ? ", only pin in this room" : ""}">${p.n}</span>`).join("");
+    }).join("");
   }
 
   /* Each floor, coloured around its pins by how far they can be trusted. Colour stops at the walls, and fades out
@@ -2144,7 +2167,8 @@ dl{margin:12px 0 0}dl div{display:flex;justify-content:space-between;gap:12px;pa
 .phones li{gap:8px;padding-block:6px}.phones .grow{padding:2px 0}.phones small{display:block}
 .calgrid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 16px;align-items:start;max-width:1300px;margin-inline:auto}
 .rangeopts{display:inline-flex;flex-wrap:wrap;gap:8px}.rangeopts[hidden]{display:none}.rangeopts button{padding:4px 12px}.ranges line{stroke-width:2;stroke-dasharray:7 5;vector-effect:non-scaling-stroke}
-.pindot{position:absolute;transform:translate(-50%,-50%);width:11px;height:11px;border-radius:50%;background:var(--c);border:2px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.45);pointer-events:auto}
+.pindot,.pinno{box-sizing:border-box;display:grid;place-items:center;width:20px;height:20px;border-radius:50%;background:var(--c);border:2px solid #fff;box-shadow:0 0 0 1px rgba(0,0,0,.45);color:#fff;font:700 11px/1 sans-serif;text-shadow:0 0 2px #000,0 0 2px #000}
+.pindot{position:absolute;transform:translate(calc(-50% + var(--dx)),-50%);pointer-events:auto}.pinno{flex:none}.pinroom{margin:14px 0 4px}.pinroom small{color:var(--mut);font-weight:400}.pinroom+.list{margin:0}
 .conf .unknown{fill:rgba(128,128,128,.32)}.conf .edge{fill:none;stroke:#555;stroke-width:1;vector-effect:non-scaling-stroke}.conf{margin-bottom:12px}
 .legend{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:13px}.legend i{width:90px;height:10px;border-radius:5px;background:linear-gradient(90deg,hsl(0,75%,42%),hsl(60,75%,42%),hsl(120,75%,42%))}.legend b{width:14px;height:10px;border-radius:3px;background:rgba(128,128,128,.45);margin-left:8px}
 .pinmap{cursor:crosshair;margin:8px 0}.pinned{position:absolute;transform:translate(-50%,-50%);color:#d32f2f;font-size:26px;font-weight:700;pointer-events:none}

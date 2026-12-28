@@ -236,13 +236,42 @@ async def test_a_pin_is_remembered_until_a_proxy_moves(hass: HomeAssistant, rada
     assert (person["position"]["x"], person["position"]["y"]) == (450, 100)
     [pin] = (await call(hass, ws.ws_pins)).result["pins"]
     assert pin["room"] == "Study" and not pin["stale"]
-    assert (pin["x"], pin["y"], pin["checked"]) == (450, 100, False)
+    assert (pin["x"], pin["y"], pin["checked"], pin["n"]) == (450, 100, False, 1)
     plan["proxies"][radar.key(HALL)]["x"] = 200  # two metres
     radar.async_forget_snapshot()
     assert (await call(hass, ws.ws_pins)).result["pins"][0]["stale"]
     assert (await call(hass, ws.ws_live)).result["people"][0]["guess"] is None
     await call(hass, ws.ws_delete_pin, pin=pin["id"])
     assert (await call(hass, ws.ws_pins)).result["pins"] == []
+
+
+async def test_pins_keep_their_numbers(hass: HomeAssistant, radar, bermuda, home) -> None:
+    _downstairs(radar, home)
+    bermuda.dump[PHONE] = phone(home["Hall"], [advert(HALL, 2), advert(STUDY, 3)])
+    signal = {radar.key(HALL): -66, radar.key(STUDY): -80}
+
+    async def add(x: int):
+        await call(hass, ws.ws_add_pin, person=radar.key(PHONE), floor_id="down", x=x, y=100, signal=signal)
+
+    async def numbers() -> list[int]:
+        return sorted(pin["n"] for pin in (await call(hass, ws.ws_pins)).result["pins"])
+
+    for x in (420, 450, 480):
+        await add(x)
+    assert await numbers() == [1, 2, 3]
+    await call(hass, ws.ws_delete_pin, pin=radar.data["pins"][1]["id"])
+    await add(500)
+    assert await numbers() == [1, 3, 4]
+
+    # Pins saved by a version without numbers get them in the order they were made, and lose nothing.
+    for pin in radar.data["pins"]:
+        del pin["n"]
+    old = [dict(pin) for pin in radar.data["pins"]]
+    await radar.async_save()
+    again = type(radar)(hass)
+    await again.async_start()
+    again.async_stop()
+    assert again.data["pins"] == [{**pin, "n": n} for n, pin in enumerate(old, 1)]
 
 
 async def test_old_readings_and_no_scale(hass: HomeAssistant, radar, bermuda, home) -> None:
